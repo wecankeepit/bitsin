@@ -1,0 +1,39 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAllowed() {
+      return request.auth != null
+             && exists(/databases/$(database)/documents/allowedUsers/$(request.auth.uid));
+    }
+
+    // Articles: only allowed users can access; owners can modify their own
+    match /articles/{articleId} {
+      allow read: if isAllowed()
+                  && resource.data.userId == request.auth.uid;
+      allow create: if isAllowed()
+                    && request.resource.data.userId == request.auth.uid;
+      allow update: if isAllowed()
+                    && resource.data.userId == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // TTS audio sub-collection: same ownership check via parent article
+    match /articles/{articleId}/ttsAudio/{level} {
+      allow read, write: if isAllowed()
+                         && get(/databases/$(database)/documents/articles/$(articleId)).data.userId == request.auth.uid;
+    }
+
+    // Allowed-users list: read-only for the user's own document, admin-managed
+    match /allowedUsers/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

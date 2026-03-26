@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+.npm-cache/
+
+# Build outputs
+frontend/dist/
+functions/lib/
+
+# Firebase
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
+storage-debug.log
+
+# Environment
+.env
+.env.local
+frontend/.env
+frontend/.env.local
+
+# Service account keys
+.service-account-key.json
+*-service-account*.json
+
+# Python
+functions-python/venv/
+functions-python/__pycache__/
+
+# IDE
+.vscode/
+.cursor/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# TypeScript
+*.tsbuildinfo
