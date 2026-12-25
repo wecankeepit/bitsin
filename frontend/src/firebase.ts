@@ -1,6 +1,11 @@
 import { initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  CACHE_SIZE_UNLIMITED,
+} from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import { getFunctions } from "firebase/functions";
 
@@ -16,6 +21,22 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
-export const db = getFirestore(app);
+
+/**
+ * IndexedDB-backed Firestore cache. This one call is what makes the article
+ * list, the article doc, settings/voice skins and the ttsSync snapshots all
+ * resolve offline — and it queues offline writes (lastReadAt, ttsLastPosition)
+ * for replay on reconnect.
+ *
+ * `CACHE_SIZE_UNLIMITED` disables LRU garbage collection: full-article word
+ * timestamps are large, and the default 40 MB budget would quietly evict the
+ * very documents a pinned article depends on.
+ */
+export const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({
+    tabManager: persistentMultipleTabManager(),
+    cacheSizeBytes: CACHE_SIZE_UNLIMITED,
+  }),
+});
 export const storage = getStorage(app);
 export const functions = getFunctions(app);

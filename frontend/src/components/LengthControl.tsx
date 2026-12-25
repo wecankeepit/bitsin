@@ -1,3 +1,4 @@
+import { useState, useRef, useEffect } from "react";
 import { SUMMARY_LEVELS, SUMMARY_LABELS, type SummaryLevel } from "../types";
 
 interface Props {
@@ -15,62 +16,99 @@ export default function LengthControl({
   loadingLevel,
   loadingExtrapolation,
 }: Props) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    return () => document.removeEventListener("mousedown", onOutside);
+  }, [open]);
+
+  const busy = loadingLevel !== null || loadingExtrapolation !== null;
+  const triggerLabel = loadingLevel ? "…" : SUMMARY_LABELS[currentLevel];
+
+  const rowBase =
+    "w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium text-left transition-colors cursor-pointer disabled:cursor-wait";
+
   return (
-    <div className="flex items-center gap-0.5 sm:gap-1 flex-wrap">
+    <div ref={ref} style={{ position: "relative", display: "flex", alignItems: "center" }}>
       <button
-        onClick={() => onExtrapolate("before")}
-        disabled={loadingExtrapolation === "before"}
-        title="Extrapolate preceding content"
-        className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-md text-xs sm:text-sm font-medium
+        onClick={() => setOpen((o) => !o)}
+        title="Summary length"
+        className="flex items-center gap-1 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-medium transition-all cursor-pointer
           bg-(--color-surface-dim) dark:bg-(--color-dark-surface)
-          text-(--color-muted) dark:text-(--color-dark-muted)
-          hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)
-          hover:bg-(--color-border) dark:hover:bg-(--color-dark-border)
-          disabled:opacity-40 transition-all cursor-pointer disabled:cursor-wait"
+          text-(--color-ink) dark:text-(--color-dark-ink)
+          hover:bg-(--color-border) dark:hover:bg-(--color-dark-border)"
       >
-        {loadingExtrapolation === "before" ? (
-          <span className="animate-spin text-[10px] sm:text-xs">↻</span>
-        ) : (
-          "←"
-        )}
+        <span className="text-(--color-muted) dark:text-(--color-dark-muted)">Length</span>
+        <span>{triggerLabel}</span>
+        <span style={{ fontSize: "0.6em", opacity: 0.7 }}>▾</span>
       </button>
 
-      {SUMMARY_LEVELS.map((level) => {
-        const isActive = currentLevel === level;
-        const isLoading = loadingLevel === level;
-        return (
+      {open && (
+        <div
+          className="bg-(--color-paper) dark:bg-(--color-dark-paper) border border-(--color-border) dark:border-(--color-dark-border)"
+          style={{
+            position: "absolute",
+            left: 0,
+            bottom: "2.2rem",
+            width: "12rem",
+            padding: "0.375rem",
+            borderRadius: "0.5rem",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.18)",
+            zIndex: 60,
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.125rem",
+          }}
+        >
+          {SUMMARY_LEVELS.map((level) => {
+            const isActive = currentLevel === level;
+            const isLoading = loadingLevel === level;
+            return (
+              <button
+                key={level}
+                onClick={() => {
+                  onLevelChange(level);
+                  setOpen(false);
+                }}
+                disabled={isLoading}
+                className={`${rowBase} ${
+                  isActive
+                    ? "bg-(--color-ink) dark:bg-(--color-dark-ink) text-(--color-paper) dark:text-(--color-dark-paper)"
+                    : "text-(--color-ink) dark:text-(--color-dark-ink) hover:bg-(--color-surface-dim) dark:hover:bg-(--color-dark-surface)"
+                }`}
+              >
+                <span>{SUMMARY_LABELS[level]}</span>
+                {isLoading && <span className="animate-spin text-[10px]">↻</span>}
+              </button>
+            );
+          })}
+
+          <div className="border-t border-(--color-border) dark:border-(--color-dark-border)" style={{ margin: "0.25rem 0" }} />
+
           <button
-            key={level}
-            onClick={() => onLevelChange(level)}
-            disabled={isLoading}
-            className={`px-1.5 sm:px-2.5 py-0.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-medium transition-all cursor-pointer disabled:cursor-wait
-              ${isActive
-                ? "bg-(--color-ink) dark:bg-(--color-dark-ink) text-(--color-paper) dark:text-(--color-dark-paper)"
-                : "bg-(--color-surface-dim) dark:bg-(--color-dark-surface) text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) hover:bg-(--color-border) dark:hover:bg-(--color-dark-border)"
-              }`}
+            onClick={() => onExtrapolate("before")}
+            disabled={busy}
+            className={`${rowBase} text-(--color-muted) dark:text-(--color-dark-muted) hover:bg-(--color-surface-dim) dark:hover:bg-(--color-dark-surface) disabled:opacity-40`}
           >
-            {isLoading ? "..." : SUMMARY_LABELS[level]}
+            <span>Extend before</span>
+            {loadingExtrapolation === "before" && <span className="animate-spin text-[10px]">↻</span>}
           </button>
-        );
-      })}
-
-      <button
-        onClick={() => onExtrapolate("after")}
-        disabled={loadingExtrapolation === "after"}
-        title="Extrapolate following content"
-        className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-md text-xs sm:text-sm font-medium
-          bg-(--color-surface-dim) dark:bg-(--color-dark-surface)
-          text-(--color-muted) dark:text-(--color-dark-muted)
-          hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)
-          hover:bg-(--color-border) dark:hover:bg-(--color-dark-border)
-          disabled:opacity-40 transition-all cursor-pointer disabled:cursor-wait"
-      >
-        {loadingExtrapolation === "after" ? (
-          <span className="animate-spin text-[10px] sm:text-xs">↻</span>
-        ) : (
-          "→"
-        )}
-      </button>
+          <button
+            onClick={() => onExtrapolate("after")}
+            disabled={busy}
+            className={`${rowBase} text-(--color-muted) dark:text-(--color-dark-muted) hover:bg-(--color-surface-dim) dark:hover:bg-(--color-dark-surface) disabled:opacity-40`}
+          >
+            <span>Extend after</span>
+            {loadingExtrapolation === "after" && <span className="animate-spin text-[10px]">↻</span>}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

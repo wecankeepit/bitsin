@@ -17,13 +17,19 @@ import re
 import io
 import uuid
 import tempfile
-from datetime import datetime
+import base64
+import binascii
+import hmac
+import json
+from datetime import datetime, timezone
+from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode, urljoin
 
-from firebase_functions import https_fn, scheduler_fn, options
+from firebase_functions import https_fn, scheduler_fn, tasks_fn, options
 from firebase_functions.params import SecretParam
-from firebase_admin import initialize_app, firestore, storage
+from firebase_admin import initialize_app, firestore, storage, auth as fb_auth
+from firebase_admin import functions as fb_functions
 import google.auth
 from googleapiclient.discovery import build as build_service
 from googleapiclient.http import MediaIoBaseDownload
@@ -33,13 +39,22 @@ from google.genai import types as genai_types
 from google import genai
 from PIL import Image
 import markdown as md_lib
+import httpx
+import nh3
 import unicodedata
+
+import openrouter as orc
+import cleanr_extract
+import ears_describe
 
 initialize_app()
 
 GEMINI_API_KEY = SecretParam("GEMINI_API_KEY")
 DRIVE_FOLDER_ID = SecretParam("DRIVE_FOLDER_ID")
 OWNER_UID = SecretParam("OWNER_UID")
+INGEST_SECRET = SecretParam("BITSIN_INGEST_SECRET")
+ARCHIVE_SECRET = SecretParam("BITSIN_ARCHIVE_SECRET")
+ARCHIVE_URL = SecretParam("DRIVE_ARCHIVE_URL")
 
 
 def _require_allowed_user(req: https_fn.CallableRequest) -> str:
@@ -57,7 +72,7 @@ def _require_allowed_user(req: https_fn.CallableRequest) -> str:
         )
     return req.auth.uid
 
-MAX_PDFS = 20
+MAX_PDFS = 500
 IMAGE_MIN_AREA = 15000
 IMAGE_MAX_ASPECT_RATIO = 10.0
 TRIAGE_MODEL = "gemini-3-flash-preview"
@@ -90,7 +105,7 @@ def _list_drive_pdfs(service, folder_id: str, limit: int = MAX_PDFS):
             orderBy="createdTime desc",
             pageSize=per_page,
             pageToken=page_token,
-            fields="nextPageToken,files(id,name,createdTime)",
+            fields="nextPageToken,files(id,name,createdTime,description)",
         ).execute()
         all_files.extend(resp.get("files", []))
         page_token = resp.get("nextPageToken")
@@ -138,36 +153,32 @@ Respond with ONLY the single word: SIMPLE or COMPLEX\
 """
 
 
-def _route_pipeline(ai_client, pdf_bytes: bytes) -> str:
-    """Send page 1 to Gemini to decide which extraction pipeline to use."""
+def _route_pipeline(owner_uid: str, pdf_bytes: bytes) -> str:
+    """Send page 1 to LLM to decide which extraction pipeline to use."""
     first_page = _extract_page_range(pdf_bytes, 0, 1)
-
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(first_page)
-        tmp_path = tmp.name
+    data_uri = orc.pdf_bytes_to_data_uri(first_page)
 
     try:
-        uploaded = ai_client.files.upload(file=tmp_path)
-        resp = ai_client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[uploaded, _ROUTE_PROMPT],
-            config=genai_types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=16,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            ),
+        answer = orc.vision_completion(
+            owner_uid,
+            [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "text", "text": _ROUTE_PROMPT},
+                ],
+            }],
+            model_key="vision",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.0,
+            max_tokens=16,
         )
-        ai_client.files.delete(name=uploaded.name)
-
-        answer = (resp.text or "").strip().upper()
-        if "COMPLEX" in answer:
+        if "COMPLEX" in answer.upper():
             return PIPELINE_DEEP
         return PIPELINE_SIMPLE
     except Exception as e:
         print(f"[route] Classification failed ({e}), defaulting to simple")
         return PIPELINE_SIMPLE
-    finally:
-        os.unlink(tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +232,7 @@ def _extract_pdf_images(pdf_bytes: bytes, out_dir: str) -> list[dict]:
 # Image triage
 # ---------------------------------------------------------------------------
 
-def _triage_image(ai_client, img_path: str) -> dict:
+def _triage_image(owner_uid: str, img_path: str) -> dict:
     fname = os.path.basename(img_path)
     try:
         img = Image.open(img_path)
@@ -238,33 +249,38 @@ def _triage_image(ai_client, img_path: str) -> dict:
         return {"action": "discard"}
 
     print(f"[triage] {fname} ({w}x{h}) — sending to LLM...")
+    triage_prompt = (
+        "You are triaging images extracted from an academic PDF.\n"
+        "Line 1: Describe what you see in exactly one sentence.\n"
+        "Line 2: Respond with ONLY 'KEEP' or 'DISCARD'.\n\n"
+        "DISCARD any of: corporate/company logos (e.g. 'Google Research', "
+        "'Google DeepMind'), brand marks, publisher emblems, product icons, "
+        "app icons (including the Gemini 4-point star), favicons, badges, "
+        "Altmetric donuts, journal mastheads, decorative stars or shapes, "
+        "gradient swatches, abstract geometric art, loading spinners, "
+        "navigation elements, social media icons, or QR codes.\n\n"
+        "KEEP only: data charts, scatter plots, line graphs, bar charts, "
+        "plots with axes and data points, scientific figures, diagrams "
+        "with labels, flowcharts, architecture diagrams, photographs, "
+        "maps, or medical images.\n\n"
+        "The deciding question: does this image convey DATA or INFORMATION "
+        "that a reader would lose if it were removed? If not, DISCARD."
+    )
     try:
-        gemini_file = ai_client.files.upload(file=img_path)
-        response = ai_client.models.generate_content(
-            model=TRIAGE_MODEL,
-            contents=[
-                gemini_file,
-                "You are triaging images extracted from an academic PDF.\n"
-                "Line 1: Describe what you see in exactly one sentence.\n"
-                "Line 2: Respond with ONLY 'KEEP' or 'DISCARD'.\n\n"
-                "DISCARD any of: corporate/company logos (e.g. 'Google Research', "
-                "'Google DeepMind'), brand marks, publisher emblems, product icons, "
-                "app icons (including the Gemini 4-point star), favicons, badges, "
-                "Altmetric donuts, journal mastheads, decorative stars or shapes, "
-                "gradient swatches, abstract geometric art, loading spinners, "
-                "navigation elements, social media icons, or QR codes.\n\n"
-                "KEEP only: data charts, scatter plots, line graphs, bar charts, "
-                "plots with axes and data points, scientific figures, diagrams "
-                "with labels, flowcharts, architecture diagrams, photographs, "
-                "maps, or medical images.\n\n"
-                "The deciding question: does this image convey DATA or INFORMATION "
-                "that a reader would lose if it were removed? If not, DISCARD.",
-            ],
-            config=genai_types.GenerateContentConfig(temperature=0.0),
+        data_uri = orc.image_file_to_data_uri(img_path)
+        text = orc.vision_completion(
+            owner_uid,
+            [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "text", "text": triage_prompt},
+                ],
+            }],
+            model_key="vision",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.0,
         )
-        ai_client.files.delete(name=gemini_file.name)
-
-        text = (response.text or "").strip()
         print(f"[triage] {fname}: LLM → {text[:120]}")
         if not text or "DISCARD" in text.upper():
             return {"action": "discard"}
@@ -281,10 +297,16 @@ def _triage_image(ai_client, img_path: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def _upload_image(article_id: str, img_name: str, img_path: str) -> str:
+    with open(img_path, "rb") as f:
+        return _upload_image_bytes(article_id, img_name, f.read(), "image/png")
+
+
+def _upload_image_bytes(article_id: str, img_name: str, data: bytes,
+                        content_type: str) -> str:
     bucket = storage.bucket()
     blob_path = f"articles/{article_id}/images/{img_name}"
     blob = bucket.blob(blob_path)
-    blob.upload_from_filename(img_path, content_type="image/png")
+    blob.upload_from_string(data, content_type=content_type)
 
     token = str(uuid.uuid4())
     blob.metadata = {"firebaseStorageDownloadTokens": token}
@@ -295,6 +317,35 @@ def _upload_image(article_id: str, img_name: str, img_path: str) -> str:
         f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}"
         f"/o/{encoded}?alt=media&token={token}"
     )
+
+
+def _build_and_upload_spine(article_id: str, pdf_bytes: bytes) -> bool:
+    """Deterministic cleanr spine extraction → articles/{id}/spine.json in
+    Storage. The Node `generateEars` callable consumes this to build the
+    main/meta ears artifact. Best-effort: a failure here must not break
+    ingestion (the article still has its eyes/hear HTML)."""
+    import json
+    try:
+        spine = cleanr_extract.extract_spine(pdf_bytes)
+    except Exception as e:  # noqa: BLE001
+        print(f"[spine] extraction failed for {article_id}: {e}")
+        return False
+    try:
+        bucket = storage.bucket()
+        blob = bucket.blob(f"articles/{article_id}/spine.json")
+        blob.upload_from_string(
+            json.dumps(spine, ensure_ascii=False),
+            content_type="application/json",
+        )
+        src = spine.get("source", {})
+        print(
+            f"[spine] {article_id}: {src.get('tokenCount')} tokens, "
+            f"{src.get('nonlangCount')} nonlang, {src.get('rawCharCount')} chars"
+        )
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[spine] upload failed for {article_id}: {e}")
+        return False
 
 
 # ===================================================================
@@ -350,6 +401,9 @@ Rules:
 or omit any sentences.
 - Preserve ALL Markdown hyperlinks [text](url) exactly as they appear. \
 Links are extremely important and must never be removed.
+- Convert any bare URLs (e.g. https://example.com/path) into clickable \
+Markdown links: [domain.com/…](https://example.com/path). Use the domain \
+and a short path hint as the link text.
 - Preserve ALL Markdown image references ![...](url) exactly as they appear. \
 Place images on their own line for proper rendering.
 - Keep the original article headline/title as an ## heading at the top.
@@ -371,28 +425,114 @@ Return ONLY the reformatted Markdown.\
 """
 
 
-def _beautify_markdown(ai_client, md_text: str) -> str:
-    resp = ai_client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[{
-            "role": "user",
-            "parts": [{"text": f"{_BEAUTIFY_PROMPT}\n\n{md_text}"}],
-        }],
-        config=genai_types.GenerateContentConfig(
-            temperature=0.1,
-            max_output_tokens=32768,
-        ),
+_BEAUTIFY_CHUNK_LIMIT = 8_000  # chars — keep small to prevent LLM early-stop truncation
+
+
+def _beautify_one_chunk(owner_uid: str, chunk: str) -> str:
+    result = orc.chat_completion(
+        owner_uid,
+        [{"role": "user", "content": f"{_BEAUTIFY_PROMPT}\n\n{chunk}"}],
+        model_key="text",
+        gemini_api_key=GEMINI_API_KEY.value,
+        temperature=0.1,
+        max_tokens=65536,
     )
-    result = (resp.text or "").strip()
+    result = result.strip()
     if result.startswith("```"):
         result = re.sub(r"^```\w*\n?", "", result)
         result = re.sub(r"\n?```$", "", result)
-    return result if result else md_text
+    if result and len(result) < len(chunk) * 0.5:
+        print(f"[beautify] WARNING: output ({len(result)} chars) much shorter "
+              f"than input ({len(chunk)} chars) — possible truncation")
+    return result if result else chunk
 
 
-def _run_simple_pipeline(ai_client, pdf_path: str, img_dir: str,
+def _split_markdown_chunks(md_text: str, limit: int) -> list[str]:
+    """Split markdown into chunks at paragraph boundaries."""
+    paragraphs = re.split(r"\n{2,}", md_text)
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for para in paragraphs:
+        para_len = len(para) + 2  # +2 for the "\n\n" separator
+        if current and current_len + para_len > limit:
+            chunks.append("\n\n".join(current))
+            current = [para]
+            current_len = para_len
+        else:
+            current.append(para)
+            current_len += para_len
+
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _beautify_markdown(owner_uid: str, md_text: str) -> str:
+    if len(md_text) <= _BEAUTIFY_CHUNK_LIMIT:
+        return _beautify_one_chunk(owner_uid, md_text)
+
+    chunks = _split_markdown_chunks(md_text, _BEAUTIFY_CHUNK_LIMIT)
+    print(f"[beautify] Long article ({len(md_text)} chars) → {len(chunks)} chunks")
+    results = []
+    for i, chunk in enumerate(chunks):
+        print(f"[beautify] Processing chunk {i+1}/{len(chunks)} ({len(chunk)} chars)")
+        results.append(_beautify_one_chunk(owner_uid, chunk))
+    return "\n\n".join(results)
+
+
+def _extract_pdf_links(pdf_path: str) -> dict[str, str]:
+    """Extract URI hyperlinks from PDF annotations.
+
+    Returns a dict mapping anchor text → URL.  When the same text links
+    to different URLs across pages, the first occurrence wins.
+    """
+    links: dict[str, str] = {}
+    try:
+        doc = pymupdf.open(pdf_path)
+        for page in doc:
+            for link in page.get_links():
+                if link.get("kind") != 2:  # kind 2 = URI
+                    continue
+                uri = link.get("uri", "").strip()
+                if not uri:
+                    continue
+                rect = link.get("from")
+                if not rect:
+                    continue
+                words = page.get_text("words", clip=pymupdf.Rect(rect))
+                if not words:
+                    continue
+                anchor = " ".join(w[4] for w in sorted(words, key=lambda w: (w[1], w[0])))
+                anchor = anchor.strip()
+                if anchor and anchor not in links:
+                    links[anchor] = uri
+        doc.close()
+    except Exception as exc:
+        print(f"[links] Warning: link extraction failed: {exc}")
+    print(f"[links] Extracted {len(links)} hyperlinks from PDF")
+    return links
+
+
+def _inject_links(md_text: str, links: dict[str, str]) -> str:
+    """Replace plain-text occurrences of link anchors with Markdown links."""
+    for anchor, url in links.items():
+        if len(anchor) < 3:
+            continue
+        escaped = re.escape(anchor)
+        # Only replace if the anchor text isn't already inside a Markdown link
+        pattern = rf"(?<!\[)({escaped})(?!\]\()"
+        replacement = f"[{anchor}]({url})"
+        md_text = re.sub(pattern, replacement, md_text, count=1)
+    return md_text
+
+
+def _run_simple_pipeline(owner_uid: str, pdf_path: str, img_dir: str,
                          article_id: str) -> tuple[str, list[dict]]:
     """pymupdf4llm extraction with cleanup, image triage, and Gemini beautify."""
+    pdf_links = _extract_pdf_links(pdf_path)
+
     md_text = pymupdf4llm.to_markdown(
         pdf_path, write_images=True, image_path=img_dir, image_format="png"
     )
@@ -401,20 +541,30 @@ def _run_simple_pipeline(ai_client, pdf_path: str, img_dir: str,
     kept_images: list[dict] = []
     for img_name in extracted:
         img_path = os.path.join(img_dir, img_name)
-        result = _triage_image(ai_client, img_path)
         pattern = r"!\[([^\]]*)\]\([^)]*" + re.escape(img_name) + r"\)"
 
-        if result["action"] == "discard":
+        try:
+            img = Image.open(img_path)
+            w, h = img.width, img.height
+            area = w * h
+            ratio = w / h if h > 0 else 999
+            if area < IMAGE_MIN_AREA or ratio > IMAGE_MAX_ASPECT_RATIO or ratio < 1 / IMAGE_MAX_ASPECT_RATIO:
+                print(f"[simple] {img_name}: DISCARD (area={area}, ratio={ratio:.1f})")
+                md_text = re.sub(pattern, "", md_text)
+                continue
+        except Exception:
             md_text = re.sub(pattern, "", md_text)
-        elif result["action"] == "transcribe":
-            md_text = re.sub(pattern, f"\n\n{result['content']}\n\n", md_text)
-        else:
-            url = _upload_image(article_id, img_name, img_path)
-            md_text = re.sub(pattern, f"![image]({url})", md_text)
-            kept_images.append({"url": url, "page": 0})
+            continue
+
+        url = _upload_image(article_id, img_name, img_path)
+        md_text = re.sub(pattern, f"![image]({url})", md_text)
+        kept_images.append({"url": url, "page": 0})
+        print(f"[simple] {img_name}: KEEP ({w}x{h})")
 
     md_text = _clean_markdown(md_text)
-    md_text = _beautify_markdown(ai_client, md_text)
+    if pdf_links:
+        md_text = _inject_links(md_text, pdf_links)
+    md_text = _beautify_markdown(owner_uid, md_text)
 
     return md_text, kept_images
 
@@ -511,35 +661,31 @@ def _extract_page_range(pdf_bytes: bytes, start: int, end: int) -> bytes:
     return out
 
 
-def _correct_chunk(ai_client, pdf_chunk_bytes: bytes, raw_md_chunk: str) -> str:
-    """Send PDF chunk + raw markdown to Gemini for correction."""
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(pdf_chunk_bytes)
-        tmp_path = tmp.name
-
-    try:
-        uploaded = ai_client.files.upload(file=tmp_path)
-        resp = ai_client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[
-                uploaded,
-                f"{_CORRECT_PROMPT}\n\n---\n\n"
-                f"MACHINE-EXTRACTED TEXT:\n\n{raw_md_chunk}",
+def _correct_chunk(owner_uid: str, pdf_chunk_bytes: bytes, raw_md_chunk: str) -> str:
+    """Send PDF chunk + raw markdown to LLM for correction."""
+    data_uri = orc.pdf_bytes_to_data_uri(pdf_chunk_bytes)
+    result = orc.vision_completion(
+        owner_uid,
+        [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": data_uri}},
+                {"type": "text", "text": (
+                    f"{_CORRECT_PROMPT}\n\n---\n\n"
+                    f"MACHINE-EXTRACTED TEXT:\n\n{raw_md_chunk}"
+                )},
             ],
-            config=genai_types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=65536,
-            ),
-        )
-        ai_client.files.delete(name=uploaded.name)
-
-        result = (resp.text or "").strip()
-        if result.startswith("```"):
-            result = re.sub(r"^```\w*\n?", "", result)
-            result = re.sub(r"\n?```$", "", result)
-        return result
-    finally:
-        os.unlink(tmp_path)
+        }],
+        model_key="vision",
+        gemini_api_key=GEMINI_API_KEY.value,
+        temperature=0.0,
+        max_tokens=65536,
+    )
+    result = result.strip()
+    if result.startswith("```"):
+        result = re.sub(r"^```\w*\n?", "", result)
+        result = re.sub(r"\n?```$", "", result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -683,10 +829,10 @@ def _add_heading_anchors(md_text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _run_deep_pipeline(
-    ai_client, pdf_bytes: bytes, pdf_path: str,
+    owner_uid: str, pdf_bytes: bytes, pdf_path: str,
     img_dir: str, article_id: str,
 ) -> tuple[str, str, list[dict]]:
-    """Hybrid pipeline: pymupdf4llm → Gemini correction → see + hear HTML.
+    """Hybrid pipeline: pymupdf4llm → LLM correction → see + hear HTML.
 
     Returns (see_html, hear_html, kept_images).
     """
@@ -699,13 +845,13 @@ def _run_deep_pipeline(
     print(f"[deep] Extracted {len(raw_images)} image(s)")
     kept_images: list[dict] = []
     for img in raw_images:
-        result = _triage_image(ai_client, img["path"])
+        result = _triage_image(owner_uid, img["path"])
         if result["action"] == "keep":
             url = _upload_image(article_id, img["name"], img["path"])
             kept_images.append({"url": url, "page": img["page"]})
     print(f"[deep] Kept {len(kept_images)} image(s)")
 
-    # 3) Gemini correction (chunked)
+    # 3) LLM correction (chunked)
     pdoc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     page_count = len(pdoc)
     pdoc.close()
@@ -730,7 +876,7 @@ def _run_deep_pipeline(
                 ce = nl
         raw_chunk = raw_md[cs:ce]
 
-        corrected_chunks.append(_correct_chunk(ai_client, chunk_pdf, raw_chunk))
+        corrected_chunks.append(_correct_chunk(owner_uid, chunk_pdf, raw_chunk))
 
     see_md = "\n\n".join(corrected_chunks)
     print(f"[deep] Corrected markdown: {len(see_md)} chars")
@@ -756,15 +902,15 @@ def _run_deep_pipeline(
             if nl > pos + _HEAR_CHUNK // 2:
                 chunk_end = nl + 2
         chunk = see_md[pos:chunk_end]
-        resp = ai_client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[f"{_HEAR_PROMPT}\n\n---\n\nDOCUMENT:\n\n{chunk}"],
-            config=genai_types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=65536,
-            ),
+        result = orc.chat_completion(
+            owner_uid,
+            [{"role": "user", "content": f"{_HEAR_PROMPT}\n\n---\n\nDOCUMENT:\n\n{chunk}"}],
+            model_key="text",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.1,
+            max_tokens=65536,
         )
-        result = (resp.text or "").strip()
+        result = result.strip()
         if result.startswith("```"):
             result = re.sub(r"^```\w*\n?", "", result)
             result = re.sub(r"\n?```$", "", result)
@@ -801,10 +947,117 @@ def _html_to_text(html: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Ear-text extractor — TTS-optimised plain text
+# ---------------------------------------------------------------------------
+
+_SKIP_TAGS = frozenset({
+    "figcaption", "figure", "nav", "footer", "aside", "style", "script",
+    "noscript",
+})
+
+_CREDIT_RE = re.compile(
+    r"(?:credit|photo|image|photograph|illustration)\s*[:—–-]?\s*"
+    r"(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s*/\s*)*"
+    r"[A-Z][A-Za-z\s/,.'&-]+",
+    re.IGNORECASE,
+)
+_ALLCAPS_CREDIT_RE = re.compile(
+    r"\b[A-Z]{2,}(?:[/\s]+[A-Z]{2,}){1,}\b"
+)
+_BARE_URL_STRIP_RE = re.compile(
+    r"https?://\S+"
+)
+
+
+class _EarTextExtractor(HTMLParser):
+    """HTMLParser that skips non-narrative elements and photo credits."""
+
+    def __init__(self):
+        super().__init__()
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _SKIP_TAGS:
+            self._skip_depth += 1
+        if tag in ("p", "div", "br", "li", "tr", "blockquote",
+                    "h1", "h2", "h3", "h4", "h5", "h6"):
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in _SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        if tag in ("p", "div", "li", "tr", "blockquote",
+                    "h1", "h2", "h3", "h4", "h5", "h6"):
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if self._skip_depth > 0:
+            return
+        self._parts.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _extract_ear_text(html: str) -> str:
+    """Produce clean, TTS-ready plain text from article HTML.
+
+    Strips: title heading, non-narrative tags (figcaption, nav, footer,
+    figure, aside, script, style), bare URLs, photo/image credits,
+    all-caps credit lines, and excess whitespace.
+    """
+    body = re.sub(r"^\s*<h[12][^>]*>[\s\S]*?</h[12]>\s*", "", html,
+                  count=1, flags=re.IGNORECASE)
+    body = re.sub(r"<img[^>]*>", "", body)
+
+    ex = _EarTextExtractor()
+    ex.feed(body)
+    text = ex.get_text()
+
+    text = _BARE_URL_STRIP_RE.sub("", text)
+    text = _CREDIT_RE.sub("", text)
+    text = _ALLCAPS_CREDIT_RE.sub("", text)
+
+    lines = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        lines.append(stripped)
+
+    text = "\n".join(lines).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text
+
+
+_BARE_URL_RE = re.compile(
+    r'(?<!["\'>=/])(?<!\bhref=["\'])(?<!\bsrc=["\'])'
+    r"(https?://[^\s<>\"')\]]+)",
+)
+
+def _autolink_html(html: str) -> str:
+    """Wrap bare URLs in HTML that aren't already inside <a> or <img> tags."""
+    def _replace(m: re.Match) -> str:
+        url = m.group(1).rstrip(".,;:)")
+        return f'<a href="{url}" target="_blank" rel="noopener noreferrer">{url}</a>'
+
+    parts = re.split(r"(<a\b[^>]*>.*?</a>|<img\b[^>]*>)", html, flags=re.DOTALL)
+    result = []
+    for i, part in enumerate(parts):
+        if i % 2 == 0:  # outside existing <a>/<img> tags
+            part = _BARE_URL_RE.sub(_replace, part)
+        result.append(part)
+    return "".join(result)
+
+
+# ---------------------------------------------------------------------------
 # Source URL extraction
 # ---------------------------------------------------------------------------
 
-def _extract_source_url(ai_client, md_text: str, drive_file_name: str) -> str:
+def _extract_source_url(md_text: str, drive_file_name: str) -> str:
     # Strip embedded image markdown and HTML img tags before scanning
     clean = re.sub(r"!\[.*?\]\(https?://\S+?\)", "", md_text[:4000])
     clean = re.sub(r'<img[^>]+src="[^"]*"[^>]*>', "", clean)
@@ -840,6 +1093,7 @@ def _extract_source_url(ai_client, md_text: str, drive_file_name: str) -> str:
     title_hint = name_match.group(2).replace("-", " ")
 
     try:
+        ai_client = genai.Client(api_key=GEMINI_API_KEY.value)
         resp = ai_client.models.generate_content(
             model=TEXT_MODEL,
             contents=[{
@@ -873,9 +1127,41 @@ def _extract_source_url(ai_client, md_text: str, drive_file_name: str) -> str:
 # Core: process a single PDF
 # ---------------------------------------------------------------------------
 
-def _process_pdf(ai_client, pdf_bytes: bytes, drive_file_id: str,
+def _drudge_headline(owner_uid: str, title: str) -> str:
+    try:
+        return orc.chat_completion(
+            owner_uid,
+            [{"role": "user", "content": (
+                "You are the editor of the Drudge Report. Given an article "
+                "title, rewrite it as a punchy Drudge Report-style headline. "
+                "Rules:\n"
+                "- ALL CAPS\n"
+                "- Short (3-8 words ideal, never more than 12)\n"
+                "- Dramatic, urgent, attention-grabbing\n"
+                "- Use ellipsis (...) sparingly\n"
+                "- Can drop articles (a, the) for punch\n"
+                "- Lean tabloid: provocative but not misleading\n"
+                "- Return ONLY the headline, nothing else\n\n"
+                f"Original title: {title}"
+            )}],
+            model_key="text",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.9,
+            max_tokens=100,
+        ).strip().strip("\"'")
+    except Exception as e:
+        print(f"[process] Drudge title generation failed: {e}")
+        return ""
+
+
+def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
                  drive_file_name: str, drive_created_time: str = "",
-                 owner_uid: str = "") -> dict:
+                 owner_uid: str = "",
+                 existing_article_id: str = "",
+                 overrides: dict | None = None) -> dict:
+    """overrides (direct ingest): sourceUrl/title/publishedAt supplied by the
+    sender are used as given instead of extracted or LLM-guessed."""
+    overrides = overrides or {}
     with tempfile.TemporaryDirectory() as tmp:
         pdf_path = os.path.join(tmp, "source.pdf")
         img_dir = os.path.join(tmp, "images")
@@ -884,76 +1170,86 @@ def _process_pdf(ai_client, pdf_bytes: bytes, drive_file_id: str,
         with open(pdf_path, "wb") as f:
             f.write(pdf_bytes)
 
+        # Compute raw PDF word count before any LLM processing
+        raw_md_for_wc = pymupdf4llm.to_markdown(pdf_path, write_images=False)
+        pdf_word_count = len(raw_md_for_wc.split())
+        print(f"[process] Raw PDF word count: {pdf_word_count}")
+        del raw_md_for_wc
+
         db = firestore.client()
-        doc_ref = db.collection("articles").document()
-        article_id = doc_ref.id
+        if existing_article_id:
+            doc_ref = db.collection("articles").document(existing_article_id)
+            article_id = existing_article_id
+        else:
+            doc_ref = db.collection("articles").document()
+            article_id = doc_ref.id
 
         # --- Route to the appropriate pipeline ---
-        pipeline = _route_pipeline(ai_client, pdf_bytes)
+        pipeline = _route_pipeline(owner_uid, pdf_bytes)
         print(f"[process] Router chose: {pipeline}")
 
         hear_html = None
         if pipeline == PIPELINE_DEEP:
             full_html, hear_html, kept_images = _run_deep_pipeline(
-                ai_client, pdf_bytes, pdf_path, img_dir, article_id,
+                owner_uid, pdf_bytes, pdf_path, img_dir, article_id,
             )
             full_text = _html_to_text(full_html)
-            source_url = _extract_source_url(
-                ai_client, full_text[:3000], drive_file_name,
+            source_url = overrides.get("sourceUrl") or _extract_source_url(
+                full_text[:3000], drive_file_name,
             )
         else:
             md_text, kept_images = _run_simple_pipeline(
-                ai_client, pdf_path, img_dir, article_id,
+                owner_uid, pdf_path, img_dir, article_id,
             )
-            source_url = _extract_source_url(
-                ai_client, md_text, drive_file_name,
+            full_html = md_lib.markdown(
+                md_text, extensions=["tables", "fenced_code"]
+            )
+            full_html = _autolink_html(full_html)
+            full_text = _html_to_text(full_html)
+            source_url = overrides.get("sourceUrl") or _extract_source_url(
+                md_text, drive_file_name,
             )
 
         # Final safeguard: never store a firebasestorage URL as sourceUrl
         if "firebasestorage" in source_url or "googleapis.com/v0/" in source_url:
             print(f"[process] Rejected firebasestorage sourceUrl, clearing")
             source_url = ""
-            full_html = md_lib.markdown(
-                md_text, extensions=["tables", "fenced_code"]
-            )
-            full_text = _html_to_text(full_html)
 
         # --- Metadata: title + tags + date ---
+        print(f"[process] Extracting metadata (title, tags, date)…")
         excerpt = full_text[:3000]
-        meta_resp = ai_client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[{
-                "role": "user",
-                "parts": [{
-                    "text": (
-                        "You are given the beginning of an article. Return exactly "
-                        "three lines:\n"
-                        "Line 1: The original headline/title of the article exactly "
-                        "as it appears in the text. Do NOT rewrite or paraphrase it.\n"
-                        "Line 2: 3-5 short category tags as a comma-separated list.\n"
-                        "Line 3: The publication date of the article in YYYY-MM-DD "
-                        "format. If no date can be found, write NONE.\n"
-                        "Return NOTHING else — no labels, no quotes, no explanation."
-                        f"\n\n{excerpt}"
-                    ),
-                }],
-            }],
-            config=genai_types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=1024,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            ),
+        meta_text = orc.chat_completion(
+            owner_uid,
+            [{"role": "user", "content": (
+                "You are given the beginning of an article. Return exactly "
+                "three lines:\n"
+                "Line 1: The original headline/title of the article exactly "
+                "as it appears in the text. Do NOT rewrite or paraphrase it.\n"
+                "Line 2: 3-5 short category tags as a comma-separated list.\n"
+                "Line 3: The publication date of the article in YYYY-MM-DD "
+                "format. If no date can be found, write NONE.\n"
+                "Return NOTHING else — no labels, no quotes, no explanation."
+                f"\n\n{excerpt}"
+            )}],
+            model_key="text",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.0,
+            max_tokens=1024,
         )
 
-        meta_lines = (meta_resp.text or "").strip().splitlines()
+        meta_lines = meta_text.strip().splitlines()
         title = (meta_lines[0].strip().strip("\"'") if meta_lines
                  else drive_file_name.replace(".pdf", ""))
+        if overrides.get("title"):
+            title = overrides["title"]
         tags_line = meta_lines[1] if len(meta_lines) > 1 else ""
         tags = [t.strip().lower() for t in tags_line.split(",")
                 if t.strip()][:5]
 
         published_at = None
         date_line = meta_lines[2].strip() if len(meta_lines) > 2 else ""
+        if overrides.get("publishedAt"):
+            date_line = overrides["publishedAt"]
         if date_line and date_line.upper() != "NONE":
             try:
                 published_at = datetime.fromisoformat(date_line)
@@ -970,56 +1266,39 @@ def _process_pdf(ai_client, pdf_bytes: bytes, drive_file_id: str,
                 pass
 
         # --- Drudge-style headline ---
-        drudge_title = ""
-        try:
-            drudge_resp = ai_client.models.generate_content(
-                model=TEXT_MODEL,
-                contents=[{
-                    "role": "user",
-                    "parts": [{
-                        "text": (
-                            "You are the editor of the Drudge Report. Given an article "
-                            "title, rewrite it as a punchy Drudge Report-style headline. "
-                            "Rules:\n"
-                            "- ALL CAPS\n"
-                            "- Short (3-8 words ideal, never more than 12)\n"
-                            "- Dramatic, urgent, attention-grabbing\n"
-                            "- Use ellipsis (...) sparingly\n"
-                            "- Can drop articles (a, the) for punch\n"
-                            "- Lean tabloid: provocative but not misleading\n"
-                            "- Return ONLY the headline, nothing else\n\n"
-                            f"Original title: {title}"
-                        ),
-                    }],
-                }],
-                config=genai_types.GenerateContentConfig(
-                    temperature=0.9,
-                    max_output_tokens=100,
-                    thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-                ),
+        print(f"[process] Generating drudge headline…")
+        drudge_title = _drudge_headline(owner_uid, title)
+
+        if not existing_article_id:
+            # --- Store PDF in Storage ---
+            bucket = storage.bucket()
+            pdf_blob = bucket.blob(f"pdfs/{article_id}/{drive_file_name}")
+            pdf_blob.upload_from_string(pdf_bytes, content_type="application/pdf")
+
+            # --- Guard against concurrent sync writing the same Drive file ---
+            dup = (
+                db.collection("articles")
+                .where("driveFileId", "==", drive_file_id)
+                .limit(1)
+                .get()
             )
-            drudge_title = (drudge_resp.text or "").strip().strip("\"'")
-        except Exception as e:
-            print(f"[process] Drudge title generation failed: {e}")
-
-        # --- Store PDF in Storage ---
-        bucket = storage.bucket()
-        pdf_blob = bucket.blob(f"pdfs/{article_id}/{drive_file_name}")
-        pdf_blob.upload_from_string(pdf_bytes, content_type="application/pdf")
-
-        # --- Guard against concurrent sync writing the same Drive file ---
-        dup = (
-            db.collection("articles")
-            .where("driveFileId", "==", drive_file_id)
-            .limit(1)
-            .get()
-        )
-        if dup:
-            print(f"[process] Skipping {drive_file_name!r} – already ingested by concurrent sync")
-            return {"articleId": dup[0].id, "title": "duplicate-skipped", "pipeline": pipeline}
+            if dup:
+                print(f"[process] Skipping {drive_file_name!r} – already ingested by concurrent sync")
+                return {"articleId": dup[0].id, "title": "duplicate-skipped", "pipeline": pipeline}
 
         # --- Write Firestore doc ---
-        drive_url = f"https://drive.google.com/file/d/{drive_file_id}/view"
+        drive_url = (f"https://drive.google.com/file/d/{drive_file_id}/view"
+                     if drive_file_id else None)
+
+        ear_text = ""
+        if hear_html:
+            ear_text = _html_to_text(hear_html)
+        elif full_html:
+            ear_text = _extract_ear_text(full_html)
+        print(f"[process] earText: {len(ear_text)} chars")
+
+        # --- cleanr spine for the ears artifact (deterministic, best-effort) ---
+        spine_ready = _build_and_upload_spine(article_id, pdf_bytes)
 
         doc_data = {
             "title": title,
@@ -1028,12 +1307,15 @@ def _process_pdf(ai_client, pdf_bytes: bytes, drive_file_id: str,
             "driveUrl": drive_url,
             "fullText": full_text,
             "fullHtml": full_html,
+            "earText": ear_text,
             "tags": tags,
             "imageUrl": None,
             "createdAt": firestore.SERVER_TIMESTAMP,
+            "processedAt": firestore.SERVER_TIMESTAMP,
             "publishedAt": published_at,
             "uploadedAt": uploaded_at,
             "lastReadAt": None,
+            "pdfWordCount": pdf_word_count,
             "summaries": {},
             "extrapolations": {"before": [], "after": []},
             "ttsLastPosition": {},
@@ -1041,12 +1323,42 @@ def _process_pdf(ai_client, pdf_bytes: bytes, drive_file_id: str,
             "driveFileName": drive_file_name,
             "pipeline": pipeline,
             "userId": owner_uid,
+            "spineReady": spine_ready,
+            # cleanr ears artifact not built yet; generateEars (Node) fills it in.
+            "earsStatus": "pending" if spine_ready else "unavailable",
         }
         if hear_html:
             doc_data["hearHtml"] = hear_html
             doc_data["hearText"] = _html_to_text(hear_html)
-        doc_ref.set(doc_data)
+        if overrides:
+            doc_data["status"] = "ready"
+            doc_data["ingestError"] = firestore.DELETE_FIELD
 
+        if existing_article_id:
+            # Reprocessing: preserve createdAt/uploadedAt/lastReadAt, clear old artifacts
+            doc_data.pop("createdAt", None)
+            doc_data.pop("uploadedAt", None)
+            doc_data.pop("lastReadAt", None)
+            doc_data["imageUrl"] = None
+            doc_data["summaries"] = {}
+            doc_data["extrapolations"] = {"before": [], "after": []}
+            doc_data["ttsLastPosition"] = {}
+            doc_data["ttsFiles"] = {}
+            doc_data["ttsStyleInstruction"] = firestore.DELETE_FIELD
+            # Clear prior cleanr ears artifact so generateEars rebuilds it
+            doc_data["cleanrMeta"] = firestore.DELETE_FIELD
+            doc_data["cleanrNonlang"] = firestore.DELETE_FIELD
+            doc_data["earsDescribed"] = firestore.DELETE_FIELD
+            # Clear ttsSync subcollection
+            for sync_doc in doc_ref.collection("ttsSync").stream():
+                sync_doc.reference.delete()
+            print(f"[process] Reprocessing article '{title[:50]}' in-place…")
+            doc_ref.update(doc_data)
+        else:
+            print(f"[process] Writing article '{title[:50]}' to Firestore…")
+            doc_ref.set(doc_data)
+
+        print(f"[process] ✓ Article saved: {article_id} — '{title[:50]}'")
         return {"articleId": article_id, "title": title, "pipeline": pipeline}
 
 
@@ -1061,6 +1373,37 @@ def _get_existing_drive_ids_fast() -> set:
     return {d.to_dict().get("driveFileId") for d in docs} - {None, ""}
 
 
+MAX_SYNC_FAILURES = 3  # skip a file after this many consecutive failures
+
+
+def _get_sync_failures() -> dict[str, int]:
+    """Return {driveFileId: failCount} for files that have failed processing."""
+    db = firestore.client()
+    docs = db.collection("syncFailures").stream()
+    return {d.id: d.to_dict().get("count", 0) for d in docs}
+
+
+def _record_sync_failure(drive_file_id: str, file_name: str, error: str):
+    """Increment failure counter for a Drive file so it gets skipped later."""
+    db = firestore.client()
+    ref = db.collection("syncFailures").document(drive_file_id)
+    snap = ref.get()
+    count = (snap.to_dict().get("count", 0) if snap.exists else 0) + 1
+    ref.set({
+        "count": count,
+        "fileName": file_name,
+        "lastError": error[:500],
+        "lastAttempt": firestore.SERVER_TIMESTAMP,
+    })
+    return count
+
+
+def _clear_sync_failure(drive_file_id: str):
+    """Remove failure record after successful processing."""
+    db = firestore.client()
+    db.collection("syncFailures").document(drive_file_id).delete()
+
+
 def _sync_impl(scan_limit: int = MAX_PDFS, max_new: int = 0,
                owner_uid: str = "") -> dict:
     """
@@ -1068,7 +1411,7 @@ def _sync_impl(scan_limit: int = MAX_PDFS, max_new: int = 0,
     max_new: cap on how many new PDFs to process (0 = all found).
     owner_uid: UID stamped on created articles for per-user access control.
     """
-    folder_id = DRIVE_FOLDER_ID.value.strip()
+    folder_id = orc.get_drive_folder_id(owner_uid, DRIVE_FOLDER_ID.value.strip())
     print(f"[sync] Starting sync for folder: {folder_id!r}  "
           f"scan_limit={scan_limit}  max_new={max_new}")
 
@@ -1080,7 +1423,14 @@ def _sync_impl(scan_limit: int = MAX_PDFS, max_new: int = 0,
     existing = _get_existing_drive_ids_fast()
     print(f"[sync] Already ingested: {len(existing)} articles")
 
-    new_files = [f for f in files if f["id"] not in existing]
+    failures = _get_sync_failures()
+    blocked = {fid for fid, cnt in failures.items() if cnt >= MAX_SYNC_FAILURES}
+    if blocked:
+        print(f"[sync] Skipping {len(blocked)} file(s) with >= {MAX_SYNC_FAILURES} failures")
+
+    new_files = [f for f in files
+                 if f["id"] not in existing and f["id"] not in blocked
+                 and not (f.get("description") or "").startswith(ARCHIVE_MARKER)]
     total_new = len(new_files)
     if max_new > 0:
         new_files = new_files[:max_new]
@@ -1090,23 +1440,28 @@ def _sync_impl(scan_limit: int = MAX_PDFS, max_new: int = 0,
         return {"added": [], "errors": [], "remaining": 0,
                 "found": 0, "message": "No new PDFs found."}
 
-    # Only initialize Gemini when there's actual work to do
-    ai = genai.Client(api_key=GEMINI_API_KEY.value)
-
     added: list[dict] = []
     errors: list[dict] = []
 
-    for f in new_files:
+    for i, f in enumerate(new_files):
+        print(f"[sync] Processing {i+1}/{len(new_files)}: {f['name'][:70]}")
+        # Record attempt *before* processing so OOM crashes still get tracked
+        _record_sync_failure(f["id"], f["name"], "in_progress (possible OOM)")
         try:
             pdf_bytes = _download_pdf(drive, f["id"])
             result = _process_pdf(
-                ai, pdf_bytes, f["id"], f["name"],
+                pdf_bytes, f["id"], f["name"],
                 drive_created_time=f.get("createdTime", ""),
                 owner_uid=owner_uid,
             )
             added.append(result)
+            _clear_sync_failure(f["id"])
         except Exception as e:
-            errors.append({"fileName": f["name"], "error": str(e)})
+            cnt = _record_sync_failure(f["id"], f["name"], str(e))
+            errors.append({"fileName": f["name"], "error": str(e),
+                           "failCount": cnt})
+            print(f"[sync] ✗ Failed ({cnt}/{MAX_SYNC_FAILURES}): "
+                  f"{f['name'][:60]} — {e}")
 
     remaining = total_new - len(new_files)
     msg = f"Added {len(added)} article(s)."
@@ -1124,20 +1479,20 @@ def _sync_impl(scan_limit: int = MAX_PDFS, max_new: int = 0,
 
 @https_fn.on_call(
     secrets=[GEMINI_API_KEY, DRIVE_FOLDER_ID, OWNER_UID],
-    memory=options.MemoryOption.GB_1,
+    memory=options.MemoryOption.GB_2,
     timeout_sec=1800,
-    min_instances=0,
+    min_instances=1,
     service_account="your-project-id@appspot.gserviceaccount.com",
 )
 def sync_drive(req: https_fn.CallableRequest) -> dict:
     """On-demand sync triggered by the frontend Update button."""
     uid = _require_allowed_user(req)
-    return _sync_impl(scan_limit=50, owner_uid=uid)
+    return _sync_impl(scan_limit=500, max_new=10, owner_uid=uid)
 
 
 @https_fn.on_call(
     secrets=[GEMINI_API_KEY, DRIVE_FOLDER_ID, OWNER_UID],
-    memory=options.MemoryOption.GB_1,
+    memory=options.MemoryOption.GB_2,
     timeout_sec=1800,
     service_account="your-project-id@appspot.gserviceaccount.com",
 )
@@ -1153,10 +1508,653 @@ def bulk_sync(req: https_fn.CallableRequest) -> dict:
 @scheduler_fn.on_schedule(
     schedule="every 5 minutes",
     secrets=[GEMINI_API_KEY, DRIVE_FOLDER_ID, OWNER_UID],
-    memory=options.MemoryOption.GB_1,
+    memory=options.MemoryOption.GB_2,
     timeout_sec=1800,
     service_account="your-project-id@appspot.gserviceaccount.com",
 )
 def sync_drive_scheduled(event: scheduler_fn.ScheduledEvent) -> None:
     """Automatic polling sync running every 5 minutes."""
-    _sync_impl(scan_limit=50, owner_uid=OWNER_UID.value)
+    _sync_impl(scan_limit=500, max_new=5, owner_uid=OWNER_UID.value.strip())
+
+
+@https_fn.on_call(
+    secrets=[GEMINI_API_KEY],
+    memory=options.MemoryOption.GB_1,
+    timeout_sec=900,
+    service_account="your-project-id@appspot.gserviceaccount.com",
+)
+def describe_ears(req: https_fn.CallableRequest) -> dict:
+    """Build the "full non-language -> language" ears variant: render each
+    detected region, have a vision model describe it, splice descriptions into
+    the cleanr main text, and overwrite hearHtml/earText with the described
+    version (its audio + sync regenerate on next pre-process/playback)."""
+    import json
+    uid = _require_allowed_user(req)
+    article_id = (req.data or {}).get("articleId", "")
+    if not article_id:
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.INVALID_ARGUMENT,
+            message="articleId is required",
+        )
+
+    db = firestore.client()
+    doc_ref = db.collection("articles").document(article_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.NOT_FOUND, message="Article not found")
+    article = snap.to_dict()
+
+    main_raw = article.get("cleanrMain")
+    regions = article.get("cleanrNonlang") or []
+    meta = article.get("cleanrMeta") or []
+    if not main_raw:
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.FAILED_PRECONDITION,
+            message="Ears artifact not built yet; build ears first.")
+    if not regions:
+        # nothing to describe — described variant equals the default ears
+        return {"described": True, "count": 0, "reason": "no-nonlang"}
+
+    bucket = storage.bucket()
+
+    # spine.json (tokens/text) powers regionText + anchorContext
+    spine = {}
+    try:
+        spine_blob = bucket.blob(f"articles/{article_id}/spine.json")
+        if spine_blob.exists():
+            spine = json.loads(spine_blob.download_as_text())
+    except Exception as e:  # noqa: BLE001
+        print(f"[describe] spine load failed: {e}")
+
+    drive_file_name = article.get("driveFileName", "")
+    pdf_blob = bucket.blob(f"pdfs/{article_id}/{drive_file_name}")
+    if not pdf_blob.exists():
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.NOT_FOUND, message="PDF not found in Storage")
+    pdf_bytes = pdf_blob.download_as_bytes()
+
+    # Crop figures from the regions persisted on the artifact (now sourced from
+    # the cleanr `assemble` API), so image ids match the ⟦nl…⟧ markers in main.
+    images = cleanr_extract.region_images_for(pdf_bytes, regions)
+    by_id = {im["id"]: im for im in images}
+
+    # group regions by label (multi-panel figures share one description) else id
+    groups: dict[str, list] = {}
+    for r in regions:
+        key = r.get("label") or r.get("id")
+        groups.setdefault(key, []).append(r)
+
+    described_count = 0
+    for _, group in groups.items():
+        imgs = [by_id[r["id"]]["jpegBase64"] for r in group if r.get("id") in by_id]
+        if not imgs:
+            continue
+        r0 = group[0]
+        region_text = ears_describe.region_text_for(spine, by_id.get(r0["id"], {})) \
+            if r0.get("kind") == "table" else None
+        anchor_ctx = None
+        if not r0.get("label") and not r0.get("caption"):
+            anchor_ctx = ears_describe.anchor_context_for(spine, r0)
+        prompt = ears_describe.build_describe_prompt(
+            r0.get("kind"), r0.get("label"), r0.get("caption"),
+            r0.get("citedBy") or [], region_text, anchor_ctx)
+        content = [{"type": "text", "text": prompt}]
+        for b in imgs[:4]:
+            content.append({"type": "image_url",
+                            "image_url": {"url": "data:image/jpeg;base64," + b}})
+        try:
+            desc = orc.vision_completion(
+                uid, [{"role": "user", "content": content}], model_key="vision",
+                gemini_api_key=GEMINI_API_KEY.value, temperature=0.2, max_tokens=8000,
+            ).strip()
+        except Exception as e:  # noqa: BLE001
+            print(f"[describe] region {r0.get('id')} failed: {e}")
+            continue
+        if not desc:
+            continue
+        for r in group:
+            r["description"] = desc
+        described_count += 1
+
+    spoken = ears_describe.substitute_nonlang(main_raw, regions, True)
+    ears_html = ears_describe.render_ears_html(spoken, meta)
+
+    update = {
+        "hearHtml": ears_html,
+        "hearText": spoken,
+        "earText": spoken,
+        "cleanrNonlang": regions,
+        "earsDescribed": True,
+    }
+    if article.get("ttsFiles"):
+        update["ttsFiles"] = {}
+    doc_ref.update(update)
+    for sync_doc in doc_ref.collection("ttsSync").stream():
+        sync_doc.reference.delete()
+
+    print(f"[describe] {article_id}: described {described_count}/{len(groups)} region groups")
+    return {"described": True, "count": described_count}
+
+
+@https_fn.on_call(
+    secrets=[GEMINI_API_KEY, DRIVE_FOLDER_ID, OWNER_UID],
+    memory=options.MemoryOption.GB_1,
+    timeout_sec=1800,
+    service_account="your-project-id@appspot.gserviceaccount.com",
+)
+def reprocess_article(req: https_fn.CallableRequest) -> dict:
+    """Re-run PDF processing for an existing article, overwriting in-place."""
+    uid = _require_allowed_user(req)
+    article_id = (req.data or {}).get("articleId", "")
+    if not article_id:
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.INVALID_ARGUMENT,
+            message="articleId is required",
+        )
+
+    db = firestore.client()
+    doc_ref = db.collection("articles").document(article_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.NOT_FOUND,
+            message="Article not found",
+        )
+
+    article = snap.to_dict()
+    drive_file_name = article.get("driveFileName", "")
+    drive_file_id = article.get("driveFileId", "")
+    bucket = storage.bucket()
+    meta = article.get("ingestMeta") or {}
+
+    if article.get("eyesSource") == "html":
+        raw = bucket.blob(f"pdfs/{article_id}/reader.html").download_as_text()
+        doc_ref.update(_reader_eyes(_build_reader_html(
+            raw, article.get("readerImages") or {}, article.get("title", ""), meta,
+            article.get("sourceUrl", ""))))
+        return {"articleId": article_id, "title": article.get("title", ""),
+                "pipeline": "reader-html"}
+
+    # Download the stored PDF from Firebase Storage
+    pdf_blob = bucket.blob(f"pdfs/{article_id}/{drive_file_name}")
+    if not pdf_blob.exists():
+        raise https_fn.HttpsError(
+            code=https_fn.FunctionsErrorCode.NOT_FOUND,
+            message="PDF not found in Storage",
+        )
+    pdf_bytes = pdf_blob.download_as_bytes()
+
+    result = _process_pdf(
+        pdf_bytes, drive_file_id, drive_file_name,
+        drive_created_time=article.get("uploadedAt", {}).isoformat()
+        if hasattr(article.get("uploadedAt"), "isoformat") else "",
+        owner_uid=uid,
+        existing_article_id=article_id,
+        overrides={
+            "sourceUrl": article.get("sourceUrl", ""),
+            "title": meta.get("title", ""),
+            "publishedAt": meta.get("publishedAt", ""),
+        } if article.get("ingestSource") == "onebrowser" else None,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Direct ingest (onebrowser): PDF in, article id out at once
+# ---------------------------------------------------------------------------
+
+MAX_INGEST_BYTES = 20 * 1024 * 1024
+MIN_READER_WORDS = 50  # thinner reader HTML falls back to the PDF pipeline
+_READER_IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png",
+                       "image/webp": "webp", "image/gif": "gif",
+                       "image/avif": "avif"}
+# Non-standard types some servers send (Chrome reports what the server said).
+_READER_IMAGE_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg",
+                         "image/x-png": "image/png"}
+_READER_TAGS = {
+    "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "a", "ul", "ol", "li",
+    "blockquote", "em", "i", "strong", "b", "u", "s", "sub", "sup", "code",
+    "pre", "figure", "figcaption", "img", "table", "thead", "tbody", "tfoot",
+    "tr", "th", "td", "caption", "dl", "dt", "dd", "abbr", "cite", "q",
+    "small", "mark", "time", "span", "div", "section", "article", "header",
+}
+_READER_ATTRS = {
+    "a": {"href", "title"}, "img": {"src", "alt", "title", "width", "height"},
+    "td": {"colspan", "rowspan"}, "th": {"colspan", "rowspan", "scope"},
+    "time": {"datetime"}, "abbr": {"title"}, "ol": {"start"},
+}
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_IMG_SRC_RE = re.compile(r'\ssrc="([^"]*)"')
+_ARTICLE_RE = re.compile(r"<article\b[^>]*>([\s\S]*)</article>", re.IGNORECASE)
+_BASE_HREF_RE = re.compile(r'<base\b[^>]*\bhref="([^"]+)"', re.IGNORECASE)
+_HREF_RE = re.compile(r'\shref="([^"]*)"')
+_EMPTY_BLOCK_RE = re.compile(r"<(p|div|section|span|header)>\s*</\1>")
+_HEADING_RE = re.compile(r"<h([1-6])>([\s\S]*?)</h\1>")
+_TRAILING_CLOSERS_RE = re.compile(r"^(?:\s*</[a-z0-9]+>)*\s*$")
+
+
+def _prune_empty_sections(body: str) -> str:
+    """Drop page-chrome leftovers Readability keeps: empty blocks, and
+    headings with no content before the next same-or-higher heading or the
+    end ("RECOMMENDED FOR YOU", "MORE FROM …")."""
+    while True:
+        prev = body
+        body = _EMPTY_BLOCK_RE.sub("", body)
+        for m in _HEADING_RE.finditer(body):
+            rest = body[m.end():]
+            nxt = _HEADING_RE.search(rest)
+            between = rest[:nxt.start()] if nxt else rest
+            if re.sub(r"<[^>]+>", "", between).strip():
+                continue
+            if nxt is None and _TRAILING_CLOSERS_RE.match(between) or (
+                    nxt and int(nxt.group(1)) <= int(m.group(1))):
+                body = body[:m.start()] + body[m.end():]
+                break
+        if body == prev:
+            return body
+ARCHIVE_MARKER = "bitsin-ingested"
+STALE_INGEST_SEC = 30 * 60
+_TRACKING_PARAMS = {"fbclid", "gclid"}
+
+
+def _normalize_source_url(url: str) -> str:
+    """https, lowercase host, no fragment, no utm_*/fbclid/gclid, no trailing
+    slash — the same normalisation onebrowser applies before sending."""
+    parts = urlsplit(url.strip())
+    query = urlencode([
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
+    ])
+    path = parts.path.rstrip("/") if parts.path not in ("", "/") else ""
+    return urlunsplit(("https", parts.netloc.lower(), path, query, ""))
+
+
+def _decode_reader_images(raw) -> tuple[list[dict], str | None]:
+    """Validate the contract-v2 `images` array; unsupported types (e.g. SVG,
+    which can carry script) are dropped, and their <img> tags with them."""
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return [], "images must be an array"
+    out = []
+    for i, im in enumerate(raw):
+        if not isinstance(im, dict) or not str(im.get("cid") or "").strip():
+            return [], f"images[{i}] needs a cid"
+        ctype = str(im.get("contentType") or "").lower().split(";")[0].strip()
+        ctype = _READER_IMAGE_ALIASES.get(ctype, ctype)
+        if ctype not in _READER_IMAGE_TYPES:
+            continue
+        try:
+            data = base64.b64decode(im.get("base64") or "", validate=True)
+        except (binascii.Error, ValueError):
+            return [], f"images[{i}].base64 is not valid base64"
+        out.append({"cid": str(im["cid"]).strip(), "contentType": ctype, "data": data})
+    return out, None
+
+
+def _store_reader_images(article_id: str, images: list[dict]) -> dict:
+    """Upload each image as its own blob; returns cid → download URL."""
+    urls = {}
+    for n, im in enumerate(images):
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", im["cid"])[:60]
+        name = f"reader-{n:03d}-{safe}.{_READER_IMAGE_TYPES[im['contentType']]}"
+        urls[im["cid"]] = _upload_image_bytes(article_id, name, im["data"], im["contentType"])
+    return urls
+
+
+def _build_reader_html(raw_html: str, image_urls: dict, title: str,
+                       meta: dict, source_url: str = "") -> str:
+    """Readability HTML → bitsin eyes HTML: allowlist-sanitised (it is
+    arbitrary web content), cid: images pointed at Storage, and the same
+    title + byline head the PDF pipeline produces (ear text strips the title)."""
+    # onebrowser sends its whole reader page; the article body is the
+    # <article> element (title/byline/date arrive as fields and are rebuilt).
+    base = _BASE_HREF_RE.search(raw_html)
+    base_url = html_unescape(base.group(1)) if base else source_url
+    article = _ARTICLE_RE.search(raw_html)
+    clean = nh3.clean(
+        article.group(1) if article else raw_html,
+        tags=_READER_TAGS, attributes=_READER_ATTRS,
+        url_schemes={"http", "https", "mailto", "cid"},
+        clean_content_tags={"script", "style", "noscript", "template", "head", "title"},
+    )
+
+    def absolute_href(m: re.Match) -> str:
+        href = html_unescape(m.group(1))
+        if not base_url or not href or href.startswith(("#", "mailto:")) or re.match(r"https?:", href):
+            return m.group(0)
+        return f' href="{html_escape(urljoin(base_url, href))}"'
+
+    clean = _HREF_RE.sub(absolute_href, clean)
+
+    def point_at_storage(m: re.Match) -> str:
+        tag = m.group(0)
+        src = _IMG_SRC_RE.search(tag)
+        if not src or not src.group(1).lower().startswith("cid:"):
+            return ""  # only images sent with the request; no hotlinking
+        url = image_urls.get(html_unescape(src.group(1)[4:]))
+        if not url:
+            return ""
+        return tag.replace(src.group(0), f' src="{html_escape(url)}"')
+
+    body = _prune_empty_sections(_IMG_TAG_RE.sub(point_at_storage, clean)).strip()
+    byline = " | ".join(x for x in (meta.get("byline"), meta.get("publication"),
+                                    meta.get("publishedAt")) if x)
+    head = f"<h2>{html_escape(title)}</h2>\n"
+    if byline:
+        head += f"<p><em>{html_escape(byline)}</em></p>\n"
+    return head + body
+
+
+def _reader_eyes(full_html: str) -> dict:
+    full_text = _html_to_text(full_html)
+    return {
+        "fullHtml": full_html,
+        "fullText": full_text,
+        "earText": _extract_ear_text(full_html),
+        "htmlWordCount": len(full_text.split()),
+        "processedAt": firestore.SERVER_TIMESTAMP,
+    }
+
+
+def _json(body: dict, status: int = 200) -> https_fn.Response:
+    return https_fn.Response(json.dumps(body), status=status,
+                             mimetype="application/json")
+
+
+def _article_url(article_id: str) -> str:
+    return f"https://your-project-id.web.app/article/{article_id}"
+
+
+def _ingest_retryable(data: dict) -> bool:
+    """Failed, or stuck in processing past any plausible run (a lost task)."""
+    status = _ingest_status(data)
+    if status == "failed":
+        return True
+    uploaded = data.get("uploadedAt")
+    return (status == "processing" and uploaded is not None
+            and (datetime.now(timezone.utc) - uploaded).total_seconds() > STALE_INGEST_SEC)
+
+
+def _ingest_status(data: dict) -> str:
+    status = data.get("status")
+    if status in ("processing", "failed"):
+        return status
+    return "ready"
+
+
+@https_fn.on_request(
+    secrets=[INGEST_SECRET, OWNER_UID],
+    memory=options.MemoryOption.MB_512,
+    timeout_sec=120,
+    service_account="your-project-id@appspot.gserviceaccount.com",
+)
+def ingest_external(req: https_fn.Request) -> https_fn.Response:
+    """POST a reader-view PDF; returns the article id immediately and queues
+    processing. GET ?id=<id> reports processing status. Bearer-secret auth."""
+    supplied = (req.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+    if not supplied or not hmac.compare_digest(
+            supplied.encode(), INGEST_SECRET.value.strip().encode()):
+        return _json({"error": "unauthorized"}, 401)
+
+    owner_uid = OWNER_UID.value.strip()
+    db = firestore.client()
+
+    if req.method == "GET":
+        article_id = (req.args.get("id") or "").strip()
+        if not article_id:
+            return _json({"error": "id is required"}, 400)
+        snap = db.collection("articles").document(article_id).get()
+        if not snap.exists:
+            return _json({"error": "not found"}, 404)
+        data = snap.to_dict()
+        body = {"status": _ingest_status(data)}
+        if data.get("ingestError"):
+            body["error"] = data["ingestError"]
+        return _json(body)
+
+    if req.method != "POST":
+        return _json({"error": "method not allowed"}, 405)
+
+    payload = req.get_json(silent=True) or {}
+    reader_email = (payload.get("readerEmail") or "").strip().lower()
+    if reader_email:
+        owner_email = (fb_auth.get_user(owner_uid).email or "").lower()
+        if reader_email != owner_email:
+            return _json({"error": "reader is not a bitsin user"}, 403)
+
+    filename = (payload.get("filename") or "").replace("/", "-").strip()
+    source_url = (payload.get("sourceUrl") or "").strip()
+    pdf_b64 = payload.get("pdfBase64") or ""
+    if not filename or not source_url or not pdf_b64:
+        return _json({"error": "pdfBase64, filename and sourceUrl are required"}, 400)
+    if not source_url.lower().startswith(("http://", "https://")):
+        return _json({"error": "sourceUrl must be an http(s) URL"}, 400)
+    if len(pdf_b64) > MAX_INGEST_BYTES * 4 // 3 + 4:
+        return _json({"error": "PDF exceeds 20 MB"}, 413)
+    try:
+        pdf_bytes = base64.b64decode(pdf_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return _json({"error": "pdfBase64 is not valid base64"}, 400)
+    if len(pdf_bytes) > MAX_INGEST_BYTES:
+        return _json({"error": "PDF exceeds 20 MB"}, 413)
+    if not pdf_bytes.startswith(b"%PDF"):
+        return _json({"error": "payload is not a PDF"}, 400)
+    if not filename.lower().endswith(".pdf"):
+        filename += ".pdf"
+    reader_html = payload.get("readerHtml")
+    if not isinstance(reader_html, str) or not reader_html.strip():
+        reader_html = ""
+    images, image_error = _decode_reader_images(payload.get("images")) if reader_html else ([], None)
+    if image_error:
+        return _json({"error": image_error}, 400)
+    if len(pdf_bytes) + sum(len(im["data"]) for im in images) > MAX_INGEST_BYTES:
+        return _json({"error": "PDF and images exceed 20 MB"}, 413)
+
+    norm_url = _normalize_source_url(source_url)
+    candidates = list({norm_url, source_url})
+    dup = (db.collection("articles")
+           .where("sourceUrl", "in", candidates).limit(1).get())
+    if dup and not _ingest_retryable(dup[0].to_dict()):
+        return _json({"articleId": dup[0].id, "status": "exists",
+                      "url": _article_url(dup[0].id)})
+
+    # A failed or stuck earlier attempt is retried in place, keeping its id.
+    doc_ref = dup[0].reference if dup else db.collection("articles").document()
+    article_id = doc_ref.id
+
+    bucket = storage.bucket()
+    bucket.blob(f"pdfs/{article_id}/{filename}").upload_from_string(
+        pdf_bytes, content_type="application/pdf")
+    if reader_html:
+        bucket.blob(f"pdfs/{article_id}/reader.html").upload_from_string(
+            reader_html, content_type="text/html; charset=utf-8")
+
+    published_at = None
+    published_raw = (payload.get("publishedAt") or "").strip()
+    if published_raw:
+        try:
+            published_at = datetime.fromisoformat(published_raw[:10])
+        except ValueError:
+            published_raw = ""
+
+    title = (payload.get("title") or "").strip()
+    display_title = title or re.sub(r"\.pdf$", "", filename, flags=re.IGNORECASE)
+    ingest_meta = {
+        "title": title,
+        "byline": (payload.get("byline") or "").strip(),
+        "publication": (payload.get("publication") or "").strip(),
+        "publishedAt": published_raw,
+    }
+
+    # Contract v2: readerHtml is the eyes source — ready at once, no PDF
+    # extraction. The PDF is kept for the Drive archive (and the fallback).
+    eyes = None
+    if reader_html:
+        image_urls = _store_reader_images(article_id, images)
+        eyes = _reader_eyes(_build_reader_html(reader_html, image_urls,
+                                               display_title, ingest_meta, norm_url))
+        if eyes["htmlWordCount"] < MIN_READER_WORDS:
+            print(f"[ingest] {article_id}: reader HTML has {eyes['htmlWordCount']} "
+                  f"words; falling back to the PDF pipeline")
+            eyes = None
+        else:
+            eyes.update({
+                "status": "ready", "eyesSource": "html", "pipeline": "reader-html",
+                "readerImages": image_urls, "spineReady": False,
+                "earsStatus": "unavailable",
+            })
+
+    doc_ref.set({
+        "title": display_title,
+        "drudgeTitle": "",
+        "sourceUrl": norm_url,
+        "driveUrl": None,
+        "fullText": "",
+        "fullHtml": "",
+        "earText": "",
+        "tags": [],
+        "imageUrl": None,
+        "createdAt": firestore.SERVER_TIMESTAMP,
+        "uploadedAt": datetime.now(timezone.utc),
+        "publishedAt": published_at,
+        "lastReadAt": None,
+        "summaries": {},
+        "extrapolations": {"before": [], "after": []},
+        "ttsLastPosition": {},
+        "driveFileName": filename,
+        "userId": owner_uid,
+        "status": "processing",
+        "ingestSource": "onebrowser",
+        "ingestMeta": ingest_meta,
+        **(eyes or {}),
+    })
+
+    try:
+        # The Python admin SDK posts task data unwrapped, but the Python task
+        # handler reads it from a "data" key — wrap it here.
+        fb_functions.task_queue("processIngested").enqueue(
+            {"data": {"articleId": article_id}})
+    except Exception as e:
+        print(f"[ingest] enqueue failed for {article_id}: {e}")
+        doc_ref.update({"status": "failed", "ingestError": f"could not queue processing: {e}"})
+        return _json({"error": "could not queue processing"}, 500)
+
+    if eyes:
+        print(f"[ingest] ready {article_id} from reader HTML "
+              f"({eyes['htmlWordCount']} words, {len(images)} images) ← {norm_url}")
+        return _json({"articleId": article_id, "status": "ready",
+                      "url": _article_url(article_id)})
+    print(f"[ingest] queued {article_id} ← {norm_url}")
+    return _json({"articleId": article_id, "status": "processing",
+                  "url": _article_url(article_id)}, 202)
+
+
+def _enrich_reader_article(doc_ref, data: dict) -> None:
+    """Reader-HTML articles are readable on arrival; tags and the drudge
+    headline follow here. Best effort — reading never waits on them."""
+    owner_uid = OWNER_UID.value.strip()
+    update = {}
+    try:
+        tags_text = orc.chat_completion(
+            owner_uid,
+            [{"role": "user", "content": (
+                "Given the beginning of an article, return 3-5 short category "
+                "tags (single words or two-word phrases) as a comma-separated "
+                "list. Return NOTHING else.\n\n" + (data.get("fullText") or "")[:3000]
+            )}],
+            model_key="text",
+            gemini_api_key=GEMINI_API_KEY.value,
+            temperature=0.0,
+            max_tokens=100,
+        )
+        update["tags"] = [t.strip().strip(".").lower() for t in tags_text.split(",")
+                          if t.strip()][:5]
+    except Exception as e:
+        print(f"[ingest] tags failed for {doc_ref.id}: {e}")
+    drudge = _drudge_headline(owner_uid, data.get("title", ""))
+    if drudge:
+        update["drudgeTitle"] = drudge
+    if update:
+        doc_ref.update(update)
+
+
+def _archive_to_drive(doc_ref, article_id: str, filename: str,
+                      pdf_bytes: bytes, source_url: str) -> None:
+    """Best effort: copy the PDF into the PrinterFriendly folder through the
+    owner's Apps Script web app (scripts/drive-archive.gs) and link it."""
+    url = ARCHIVE_URL.value.strip()
+    if not url.startswith("https://"):
+        return
+    try:
+        resp = httpx.post(url, json={
+            "secret": ARCHIVE_SECRET.value.strip(),
+            "articleId": article_id,
+            "filename": filename,
+            "sourceUrl": source_url,
+            "pdfBase64": base64.b64encode(pdf_bytes).decode(),
+        }, follow_redirects=True, timeout=120)
+        result = resp.json()
+        if not result.get("fileId"):
+            raise RuntimeError(result.get("error") or f"HTTP {resp.status_code}")
+        doc_ref.update({
+            "driveFileId": result["fileId"],
+            "driveUrl": f"https://drive.google.com/file/d/{result['fileId']}/view",
+            "archiveError": firestore.DELETE_FIELD,
+        })
+        print(f"[ingest] archived {article_id} → Drive {result['fileId']}")
+    except Exception as e:
+        print(f"[ingest] archive failed for {article_id}: {e}")
+        doc_ref.update({"archiveError": str(e)[:300]})
+
+
+@tasks_fn.on_task_dispatched(
+    retry_config=options.RetryConfig(max_attempts=1),
+    rate_limits=options.RateLimits(max_concurrent_dispatches=2),
+    secrets=[GEMINI_API_KEY, OWNER_UID, ARCHIVE_SECRET, ARCHIVE_URL],
+    memory=options.MemoryOption.GB_2,
+    timeout_sec=1800,
+    service_account="your-project-id@appspot.gserviceaccount.com",
+)
+def processIngested(req: tasks_fn.CallableRequest) -> None:
+    article_id = (req.data or {}).get("articleId", "")
+    db = firestore.client()
+    doc_ref = db.collection("articles").document(article_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        print(f"[ingest] {article_id} vanished before processing")
+        return
+    data = snap.to_dict()
+    if data.get("eyesSource") == "html":
+        _enrich_reader_article(doc_ref, data)
+        pdf_bytes = storage.bucket().blob(
+            f"pdfs/{article_id}/{data['driveFileName']}").download_as_bytes()
+        _archive_to_drive(doc_ref, article_id, data["driveFileName"], pdf_bytes,
+                          data.get("sourceUrl", ""))
+        return
+    if data.get("status") != "processing":
+        print(f"[ingest] {article_id} is {data.get('status')!r}, skipping")
+        return
+
+    filename = data["driveFileName"]
+    meta = data.get("ingestMeta") or {}
+    try:
+        pdf_bytes = storage.bucket().blob(
+            f"pdfs/{article_id}/{filename}").download_as_bytes()
+        _process_pdf(
+            pdf_bytes, "", filename,
+            owner_uid=OWNER_UID.value.strip(),
+            existing_article_id=article_id,
+            overrides={
+                "sourceUrl": data.get("sourceUrl", ""),
+                "title": meta.get("title", ""),
+                "publishedAt": meta.get("publishedAt", ""),
+            },
+        )
+    except Exception as e:
+        print(f"[ingest] ✗ {article_id}: {e}")
+        doc_ref.update({"status": "failed", "ingestError": str(e)[:500]})
+        return
+    _archive_to_drive(doc_ref, article_id, filename, pdf_bytes,
+                      data.get("sourceUrl", ""))

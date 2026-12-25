@@ -1,7 +1,7 @@
 # bitsin
 
-**Source snapshot** — a point-in-time copy of the working bitsin codebase
-with secrets and project-specific identifiers removed.
+**Source snapshot** — a point-in-time copy of the working bitsin codebase with
+secrets and project-specific identifiers removed.
 
 For an introduction to what bitsin does:
 **[wecankeepit.org/bitsin](https://wecankeepit.org/bitsin)**
@@ -10,132 +10,92 @@ This is not a maintained open-source project. There is no issue tracker, no PR
 workflow, and no guarantee of updates. If you want to run your own instance,
 follow the setup guide below.
 
-**Stack:** React + Vite + TypeScript + Tailwind CSS v4, Firebase (Auth,
-Firestore, Cloud Functions, Hosting, Storage), Google Gemini, Google Cloud TTS.
-
----
-
-## Architecture
-
-```
-frontend/                    # React SPA (Vite + TypeScript)
-├── src/
-│   ├── components/          # ArticleList, ArticlePage, DrudgePage, AudioPlayer,
-│   │                        # ChatBox, LengthControl, SyncedHtml, SyncedText
-│   ├── services/            # API calls and Firestore reads
-│   ├── firebase.ts          # Firebase initialization (reads from env vars)
-│   └── types.ts             # TypeScript types
-functions/                   # Firebase Cloud Functions (TypeScript, 2nd gen)
-└── src/
-    ├── summarize.ts         # Gemini-powered length control (½, ¼, ⅛, abstract, TL;DR)
-    ├── chat.ts              # Gemini chat with article context
-    ├── tts.ts               # Gemini TTS (high quality, chunked WAV)
-    ├── fastTts.ts           # Google Cloud TTS (fast MP3 preview + full)
-    ├── generateImage.ts     # Gemini Imagen editorial illustrations
-    └── ingestPdf.ts         # PDF text extraction + metadata via Gemini
-functions-python/            # Firebase Cloud Functions (Python)
-└── main.py                  # Google Drive sync, PDF ingestion pipelines
-                             # (simple + deep/academic), image triage
-firebase.json                # Firebase configuration
-firestore.rules              # Firestore security rules
-storage.rules                # Storage security rules
-```
+**Stack:** React, Vite, TypeScript, Tailwind CSS v4, Firebase (Auth, Firestore,
+Cloud Functions, Hosting, Storage), OpenRouter, Google Gemini, Google Cloud TTS,
+and optional self-hosted voices on Modal.
 
 ---
 
 ## Features
 
-- **Length control** — Summarize to ½, ¼, ⅛, abstract, or TL;DR. Extrapolate before/after.
-- **Text-to-speech** — Gemini TTS + Google Cloud TTS with play/pause, skip, speed control, and resume.
-- **AI chat** — Ask questions about whatever you're reading, with full text in context.
-- **AI-generated article images** — Each article gets a unique editorial illustration via Gemini Imagen.
-- **PDF ingestion** — Upload PDFs or auto-sync from a Google Drive folder.
-- **Drudge Report view** — A Drudge-style front page ranked by freshness and reading affinity.
+- **Length control** — summarize to ½, ¼, ⅛, abstract, or TL;DR, or extrapolate before and after.
+- **Listening** — play, pause, skip, change speed and resume, with each word highlighted as it is spoken.
+- **Narration queue** — long articles are narrated on the server, and each recording is checked before it is kept.
+- **Choice of voices** — Gemini, Google Cloud, Fish Audio, DeepInfra and fal, or voices you host yourself.
+- **Text made for the ear** — citations, page furniture and figures are handled before anything is read aloud.
+- **Offline reading** — installs as an app and keeps chosen articles and their audio on the device.
+- **AI chat** — ask questions with the whole article in context.
+- **Your own keys and models** — connect OpenRouter and pick the models in Settings.
+- **PDFs and web articles** — upload, sync a Google Drive folder, or send in a reader page through a private endpoint.
+- **Sharing** — a read-only public link for a single article.
+- **Focus mode**, article illustrations, and a front page in the style of the Drudge Report.
 
----
+## Architecture
 
-## Prerequisites
-
-- **Node.js** ≥ 22
-- **Python** ≥ 3.11 (for Python Cloud Functions)
-- **Firebase CLI**: `npm install -g firebase-tools`
-- A **Firebase project** (Blaze plan required for Cloud Functions)
-- A **Gemini API key** (for summarization, chat, TTS, image generation, PDF processing)
-
----
-
-## Setup Guide
-
-### 1. Create a Firebase Project
-
-1. Go to [Firebase Console](https://console.firebase.google.com/)
-2. Create a new project
-3. Enable these services:
-   - **Authentication** (Google sign-in provider)
-   - **Cloud Firestore**
-   - **Cloud Storage**
-   - **Cloud Functions** (requires Blaze billing plan)
-   - **Hosting**
-4. Register a **Web app** in Project Settings and copy the config values
-
-### 2. Configure Environment
-
-```bash
-cp frontend/.env.example frontend/.env
-# Fill in the Firebase config values from step 1
+```
+frontend/                  # React app (installable, works offline)
+└── src/
+    ├── components/        # article list and page, audio player, settings, voice picker
+    ├── hooks/             # focus mode, online state, tap actions
+    └── services/          # API calls, device storage, eye-to-ear text mapping
+functions/src/             # Cloud Functions (TypeScript)
+├── summarize.ts, chat.ts  # length control and chat
+├── openrouter.ts          # model calls and per-user settings
+├── tts.ts, fastTts.ts, streamTts.ts, batchTts.ts, narrationQueue.ts
+├── ttsSync.ts             # word timings
+├── voiceSkins.ts, voiceCloning.ts, voiceTrainingCallback.ts
+└── cleanr/                # text for the ear; calls hilink's /api/cleanr/assemble
+functions-python/          # Cloud Functions (Python): PDF extraction, Drive sync, direct ingest
+tier3/                     # optional: word alignment and self-hosted voices, on Modal
+scripts/drive-archive.gs   # optional: files a copy of each ingested PDF in Google Drive
 ```
 
-### 3. Set Secrets
+The text for the ear comes from [hilink](https://github.com/wecankeepit/hilink)'s
+`/api/cleanr/assemble` endpoint, called with your own OpenRouter key. To use a
+different server, set `CLEANR_BASE_URL` for the functions.
+
+## Setup
+
+You need Node.js 22, Python 3.11 or later, the Firebase CLI, a Firebase project on
+the Blaze plan, and a Gemini API key.
+
+1. In the Firebase console, enable Authentication (Google sign-in), Firestore,
+   Storage, Functions and Hosting, and register a web app.
+2. `cp frontend/.env.example frontend/.env` and fill in the web app's values.
+3. Replace `your-firebase-project-id` in `.firebaserc`, and `your-project-id` in
+   `functions/`, `functions-python/` and `storage.cors.json`.
+4. Set the secrets with `firebase functions:secrets:set NAME`:
+
+| Secret | What it is for |
+|---|---|
+| `GEMINI_API_KEY` | default models |
+| `OWNER_UID` | the Firebase user who owns synced and ingested articles |
+| `DRIVE_FOLDER_ID` | the Google Drive folder to sync |
+| `BITSIN_INGEST_SECRET` | password for the direct ingest endpoint |
+| `BITSIN_ARCHIVE_SECRET`, `DRIVE_ARCHIVE_URL` | the Drive archive script |
+| `DEEPINFRA_API_KEY` | DeepInfra voices |
+| `MODAL_ALIGN_URL`, `MODAL_SHARED_SECRET` | word timings |
+| `MODAL_SYNTH_URL`, `MODAL_SYNTH_URL_CHATTERBOX`, `MODAL_SYNTH_URL_F5`, `MODAL_TRAIN_URL`, `VOICE_CALLBACK_SECRET` | self-hosted voices |
+
+   Firebase asks for every secret the code names, so give the parts you don't use a placeholder value.
+
+5. Install and deploy:
 
 ```bash
-# Gemini API key (used by all Cloud Functions)
-firebase functions:secrets:set GEMINI_API_KEY
-
-# Google Drive folder ID (for auto-sync — optional)
-firebase functions:secrets:set DRIVE_FOLDER_ID
-```
-
-### 4. Update Project References
-
-Search for `your-firebase-project-id` and `your-project-id` in the codebase
-and replace with your actual Firebase project ID. Key locations:
-- `.firebaserc`
-- `functions-python/main.py` (service account email)
-
-### 5. Install Dependencies
-
-```bash
-# Frontend
-cd frontend && npm install && cd ..
-
-# TypeScript Cloud Functions
-cd functions && npm install && cd ..
-
-# Python Cloud Functions
-cd functions-python
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-cd ..
-```
-
-### 6. Deploy
-
-```bash
-# Build TypeScript functions
-cd functions && npm run build && cd ..
-
-# Deploy everything
+(cd frontend && npm install && npm run build)
+(cd functions && npm install && npm run build)
+(cd functions-python && python3 -m venv venv && venv/bin/pip install -r requirements.txt)
 firebase deploy
 ```
 
-### 7. Run Frontend Locally
+6. In Firestore, create an empty document at `allowedUsers/<your user id>`.
 
-```bash
-cd frontend && npm run dev
-```
+Everyone on that list shares one library: any of them can read and change every
+article. Keep it to yourself, or tighten `firestore.rules` and `storage.rules` first.
 
-Visit `http://localhost:3000`. The frontend talks directly to the remote Firebase project.
+Only copy a voice if the person it belongs to has agreed.
+
+To work on the frontend: `cd frontend && npm run dev`.
 
 ---
 
@@ -144,10 +104,4 @@ Visit `http://localhost:3000`. The frontend talks directly to the remote Firebas
 CC0 1.0 Universal — this work is dedicated to the public domain.
 See [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) for details.
 
-## Legal / Copyright
-
 Knowledge lives in relationship, not ownership.
-
----
-
-*This snapshot was generated on 2026-03-26.*

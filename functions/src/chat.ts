@@ -1,7 +1,7 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
-import { GoogleGenAI } from "@google/genai";
 import { requireAllowedUser } from "./auth";
+import { chatCompletion } from "./openrouter";
 
 const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
@@ -24,7 +24,7 @@ interface ChatMessage {
 export const chatWithArticle = onCall(
   { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
   async (request) => {
-    await requireAllowedUser(request.auth);
+    const uid = await requireAllowedUser(request.auth);
 
     const { messages, currentText } = request.data as {
       articleId: string;
@@ -39,41 +39,27 @@ export const chatWithArticle = onCall(
       );
     }
 
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey.value() });
-
-    const contents = [
+    const orMessages = [
+      { role: "system" as const, content: SYSTEM_INSTRUCTION },
       {
         role: "user" as const,
-        parts: [
-          {
-            text: `Here is the article text the user is currently viewing:\n\n---\n\n${currentText}\n\n---\n\nPlease use this as context for the following conversation.`,
-          },
-        ],
+        content: `Here is the article text the user is currently viewing:\n\n---\n\n${currentText}\n\n---\n\nPlease use this as context for the following conversation.`,
       },
       {
-        role: "model" as const,
-        parts: [
-          {
-            text: "I've read the article. I'm ready to discuss it with you.",
-          },
-        ],
+        role: "assistant" as const,
+        content: "I've read the article. I'm ready to discuss it with you.",
       },
       ...messages.map((m) => ({
-        role: (m.role === "assistant" ? "model" : "user") as "model" | "user",
-        parts: [{ text: m.content }],
+        role: m.role as "user" | "assistant",
+        content: m.content,
       })),
     ];
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3-flash-preview",
-      contents,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        temperature: 0.7,
-        maxOutputTokens: 2048,
-      },
+    const response = await chatCompletion(uid, orMessages, "text", {
+      temperature: 0.7,
+      max_tokens: 2048,
     });
 
-    return { response: response.text || "" };
+    return { response };
   },
 );

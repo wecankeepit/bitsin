@@ -3,37 +3,46 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isAllowed() {
+    function isAllowedUser() {
       return request.auth != null
-             && exists(/databases/$(database)/documents/allowedUsers/$(request.auth.uid));
+          && exists(/databases/$(database)/documents/allowedUsers/$(request.auth.uid));
     }
 
-    // Articles: only allowed users can access; owners can modify their own
+    function isShared(articleId) {
+      return get(/databases/$(database)/documents/articles/$(articleId)).data.shared == true;
+    }
+
     match /articles/{articleId} {
-      allow read: if isAllowed()
-                  && resource.data.userId == request.auth.uid;
-      allow create: if isAllowed()
-                    && request.resource.data.userId == request.auth.uid;
-      allow update: if isAllowed()
-                    && resource.data.userId == request.auth.uid;
-      allow delete: if false;
+      // Public read when the owner has flipped the share toggle on; the
+      // article id is an unguessable 20-char Firestore id acting as the
+      // capability token. Writes stay allowlisted.
+      allow read: if isAllowedUser() || resource.data.shared == true;
+      allow write: if isAllowedUser();
     }
 
-    // TTS audio sub-collection: same ownership check via parent article
     match /articles/{articleId}/ttsAudio/{level} {
-      allow read, write: if isAllowed()
-                         && get(/databases/$(database)/documents/articles/$(articleId)).data.userId == request.auth.uid;
+      allow read, write: if isAllowedUser();
     }
 
-    // Allowed-users list: read-only for the user's own document, admin-managed
-    match /allowedUsers/{userId} {
-      allow read: if request.auth != null && request.auth.uid == userId;
+    match /articles/{articleId}/ttsSync/{level} {
+      allow read: if isAllowedUser() || isShared(articleId);
       allow write: if false;
     }
 
-    // Default deny
-    match /{document=**} {
-      allow read, write: if false;
+    // Narration queue. The client watches these to render batch progress;
+    // only the queue functions (admin SDK, which bypasses rules) may write.
+    match /ttsJobs/{articleId} {
+      allow read: if isAllowedUser();
+      allow write: if false;
+    }
+
+    match /settings/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+
+    match /allowedUsers/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
     }
   }
 }

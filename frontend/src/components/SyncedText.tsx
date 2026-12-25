@@ -1,4 +1,5 @@
 import { useMemo, useRef, useEffect, useState, useCallback } from "react";
+import type { WordTimestamp } from "../services/api";
 
 interface Props {
   text: string;
@@ -8,6 +9,9 @@ interface Props {
   generating: boolean;
   onSeek: (fraction: number) => void;
   onStartPlayback: (fraction: number) => void;
+  wordTimestamps?: WordTimestamp[] | null;
+  audioDuration?: number;
+  currentTimeSec?: number;
 }
 
 interface Sentence {
@@ -40,12 +44,13 @@ function splitIntoSentences(text: string): Sentence[] {
   return sentences;
 }
 
+const SYNC_DELAY_SEC = 0.4;
 const DOUBLE_CLICK_MS = 300;
 const LONG_PRESS_MS = 500;
 
 export default function SyncedText({
   text, progress, isPlaying, audioLoaded, generating,
-  onSeek, onStartPlayback,
+  onSeek, onStartPlayback, wordTimestamps, audioDuration, currentTimeSec,
 }: Props) {
   const activeRef = useRef<HTMLSpanElement | null>(null);
   const [playheadIdx, setPlayheadIdx] = useState(0);
@@ -89,14 +94,35 @@ export default function SyncedText({
     [allSentences],
   );
 
+  const hasSyncData = !!(wordTimestamps && wordTimestamps.length > 0);
+
   const activeSentenceIndex = useMemo(() => {
-    if (progress <= 0 || allSentences.length === 0) return -1;
-    const charPos = progress * totalChars;
+    // Only highlight with real per-word timing; approximate highlighting drifts
+    // against the audio and is worse than none.
+    if (allSentences.length === 0 || !hasSyncData) return -1;
+
+    const wts = wordTimestamps!;
+    // Prefer absolute playback time; mobile browsers report bogus duration for
+    // cloned-voice MP3s, which breaks the progress*duration path.
+    const useAbs = currentTimeSec != null && currentTimeSec > 0;
+    if (!useAbs && progress <= 0) return -1;
+    const dur = audioDuration && audioDuration > 0 && isFinite(audioDuration)
+      ? audioDuration
+      : wts[wts.length - 1].end;
+    const rawTime = useAbs ? currentTimeSec! : progress * dur;
+    const currentTime = Math.max(0, rawTime - SYNC_DELAY_SEC);
+    let activeCharPos = 0;
+    for (let i = wts.length - 1; i >= 0; i--) {
+      if (currentTime >= wts[i].start) {
+        activeCharPos = wts[i].charStart;
+        break;
+      }
+    }
     for (let i = 0; i < allSentences.length; i++) {
-      if (charPos < allSentences[i].charEnd) return i;
+      if (activeCharPos < allSentences[i].charEnd) return i;
     }
     return allSentences.length - 1;
-  }, [progress, allSentences, totalChars]);
+  }, [progress, allSentences, hasSyncData, wordTimestamps, audioDuration, currentTimeSec]);
 
   useEffect(() => {
     if (isPlaying && activeSentenceIndex >= 0) {
@@ -137,8 +163,24 @@ export default function SyncedText({
 
   const sentenceFraction = useCallback((idx: number): number => {
     if (allSentences.length === 0 || totalChars === 0) return 0;
-    return allSentences[idx].charStart / totalChars;
-  }, [allSentences, totalChars]);
+    const charPos = allSentences[idx].charStart;
+
+    if (wordTimestamps && wordTimestamps.length > 0) {
+      const dur = audioDuration && audioDuration > 0
+        ? audioDuration
+        : wordTimestamps[wordTimestamps.length - 1].end;
+      if (dur > 0) {
+        for (let i = wordTimestamps.length - 1; i >= 0; i--) {
+          if (charPos >= wordTimestamps[i].charStart) {
+            return wordTimestamps[i].start / dur;
+          }
+        }
+        return 0;
+      }
+    }
+
+    return charPos / totalChars;
+  }, [allSentences, totalChars, wordTimestamps, audioDuration]);
 
   const handleSentenceClick = (idx: number) => {
     if (isPlaying) {

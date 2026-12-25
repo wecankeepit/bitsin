@@ -1,7 +1,22 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { fetchArticles, syncDrive, bulkSync, generateArticleImage, updateLastRead, clearLastRead } from "../services/api";
+import { fetchArticles, fetchArticle, syncDrive, bulkSync, generateArticleImage, updateLastRead, clearLastRead, reprocessArticle, getSettings, enqueueNarration, subscribeNarrationJobs } from "../services/api";
+import type { NarrationJob, NarrationStatus } from "../services/api";
+
+/** Survives reloads so an interrupted batch still finishes its downloads. */
+const TRACKED_KEY = "bitsin:narrationBatch";
 import type { Article } from "../types";
+import { useOnline } from "../hooks/useOnline";
+import { fmtBytes } from "../services/cache";
+import {
+  pinArticle,
+  unpinArticleAll,
+  getPinnedIds,
+  getPins,
+  estimatePinBytes,
+  prefetchRecentArticleTexts,
+} from "../services/offline";
+import ConfirmModal from "./ConfirmModal";
 
 type SortField = "title" | "source" | "published" | "uploaded" | "lastread";
 type SortDir = "asc" | "desc";
@@ -41,6 +56,30 @@ function fmtDateTime(d: Date | undefined | null): string {
   const h = String(d.getHours()).padStart(2, "0");
   const min = String(d.getMinutes()).padStart(2, "0");
   return `${y}${m}${day}-${h}${min}`;
+}
+
+function fmtWordCount(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+function fmtElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, "0")}`;
+}
+
+interface BatchProgress {
+  kind: "reprocess" | "tts" | "pin" | "ttspin";
+  total: number;
+  done: number;
+  current: string | null;
+  startedAt: number;
+  processed: number;
+  skipped: number;
+  failed: number;
+  finished: boolean;
+  summary: string | null;
 }
 
 function getDateField(a: Article, field: SortField): Date | undefined {
@@ -91,9 +130,358 @@ export default function ArticleList() {
   const [generatingImages, setGeneratingImages] = useState<Set<string>>(new Set());
   const triggeredRef = useRef<Set<string>>(new Set());
 
+  const online = useOnline();
+
+  // The "pre-processed" green dot reflects whichever Full voice is selected:
+  // a custom voice caches under "full-full--{id}", the default under "gemini-full".
+  const [ttsFullSelector, setTtsFullSelector] = useState("");
+  const fullTtsKey = ttsFullSelector.startsWith("voice:")
+    ? `full-full--${ttsFullSelector.slice("voice:".length)}`
+    : "gemini-full";
+  useEffect(() => {
+    getSettings().then((s) => {
+      setTtsFullSelector(s.models?.ttsFull || "");
+    }).catch(() => {});
+  }, []);
+
+  // --- Trip mode (offline pinning) --------------------------------------
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set());
+  // Per-article "remove download" confirmation (tap the card's ▣ badge).
+  const [confirmUnpin, setConfirmUnpin] = useState<{ article: Article; bytes: number } | null>(null);
+  const [pinStep, setPinStep] = useState<{ id: string; step: string } | null>(null);
+  const [offlineOnly, setOfflineOnly] = useState(false);
+
+  const refreshPins = useCallback(() => {
+    getPinnedIds().then(setPinnedIds).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshPins();
+    const onChange = () => refreshPins();
+    window.addEventListener("bitsin:pinsChanged", onChange);
+    return () => window.removeEventListener("bitsin:pinsChanged", onChange);
+  }, [refreshPins]);
+
   type ReadFilter = "all" | "read" | "unread";
   const FILTER_CYCLE: ReadFilter[] = ["all", "read", "unread"];
   const FILTER_LABEL: Record<ReadFilter, string> = { all: "All", read: "Read", unread: "Unread" };
+
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [batchProcessing, setBatchProcessing] = useState(false);
+  const [progress, setProgress] = useState<BatchProgress | null>(null);
+
+  // --- Narration queue ----------------------------------------------------
+  // Server-side job state, live. The `tracked` list is the batch this device
+  // is currently interested in; it outlives the page so a reload (or a flight
+  // home) still shows where the queue got to and still finishes the downloads.
+  const [narrationJobs, setNarrationJobs] = useState<Record<string, NarrationJob>>({});
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [tracked, setTracked] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(TRACKED_KEY);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => subscribeNarrationJobs(setNarrationJobs), []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TRACKED_KEY, JSON.stringify(tracked));
+    } catch { /* private mode / quota — the queue itself is unaffected */ }
+  }, [tracked]);
+
+  const queueStats = useMemo(() => {
+    const jobs = tracked.map((id) => narrationJobs[id]).filter(Boolean);
+    const by = (s: NarrationStatus) => jobs.filter((j) => j.status === s).length;
+    const done = by("done") + by("skipped");
+    const failed = by("failed");
+    const running = jobs.find((j) => j.status === "running") || null;
+    return {
+      total: tracked.length,
+      done,
+      failed,
+      running,
+      pending: by("queued") + by("running"),
+      settled: jobs.length > 0 && done + failed === tracked.length,
+      pinned: tracked.filter((id) => pinnedIds.has(id)).length,
+    };
+  }, [tracked, narrationJobs, pinnedIds]);
+
+  /**
+   * A batch is a long *foreground* job. One article can take 5-11 minutes —
+   * mostly waiting on server-side word-timing alignment — and the loop only
+   * issues the next request once the current one resolves. So if the tab is
+   * discarded or the device sleeps mid-wait, the in-flight call dies and the
+   * remaining articles are never requested. The server still finishes the
+   * article it had already started, which is exactly why an interrupted run
+   * leaves the first one done and the rest untouched.
+   *
+   * Hold a screen wake lock for the duration and warn before unload. Neither is
+   * a guarantee — a wake lock can be refused, and the OS can still evict the
+   * tab — but together they cover the common cases (tablet dimming, an
+   * accidental reload).
+   */
+  useEffect(() => {
+    if (!batchProcessing) return;
+    type Sentinel = { release: () => Promise<void> };
+    const wakeLock = (navigator as Navigator & {
+      wakeLock?: { request: (kind: string) => Promise<Sentinel> };
+    }).wakeLock;
+    let lock: Sentinel | null = null;
+    let cancelled = false;
+    const acquire = async () => {
+      if (!wakeLock || lock) return;
+      try {
+        const got = await wakeLock.request("screen");
+        if (cancelled) await got.release().catch(() => {});
+        else lock = got;
+      } catch {
+        // Refused (unsupported, or the tab isn't visible). Not fatal.
+      }
+    };
+    void acquire();
+    // The lock is released automatically whenever the tab is hidden, so take it
+    // again each time we come back to the foreground.
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") { lock = null; void acquire(); }
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      void lock?.release().catch(() => {});
+    };
+  }, [batchProcessing]);
+  // Ticks every second while a batch is running so the elapsed clock advances
+  // even when the server is mid-article — proving liveness vs. a stuck job.
+  const [, setNow] = useState(0);
+  useEffect(() => {
+    if (!progress || progress.finished) return;
+    const t = setInterval(() => setNow((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [progress]);
+
+  const toggleSelect = useCallback((id: string, e: React.MouseEvent | React.ChangeEvent) => {
+    e.stopPropagation();
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleBatchReprocess = useCallback(async () => {
+    if (selected.size === 0 || batchProcessing) return;
+    setBatchProcessing(true);
+    const ids = Array.from(selected);
+    const titleOf = new Map(articles.map((a) => [a.id, a.title]));
+    let processed = 0;
+    let failed = 0;
+    const errors: string[] = [];
+    setProgress({
+      kind: "reprocess", total: ids.length, done: 0, current: titleOf.get(ids[0]) || ids[0],
+      startedAt: Date.now(), processed: 0, skipped: 0, failed: 0, finished: false, summary: null,
+    });
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      setProgress((p) => p && { ...p, current: titleOf.get(id) || id, done: i });
+      try {
+        await reprocessArticle(id);
+        processed++;
+      } catch (err) {
+        failed++;
+        errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      setProgress((p) => p && { ...p, done: i + 1, processed, failed });
+    }
+    if (errors.length > 0) console.error("Reprocess errors:", errors);
+    setProgress((p) => p && {
+      ...p, finished: true, current: null,
+      summary: failed > 0
+        ? `Reprocessed ${processed}/${ids.length} · ${failed} failed (see console)`
+        : `Reprocessed ${ids.length} article${ids.length !== 1 ? "s" : ""}`,
+    });
+    setSelected(new Set());
+    const refreshed = await fetchArticles();
+    setArticles(refreshed);
+    setBatchProcessing(false);
+    setTimeout(() => setProgress(null), 10000);
+  }, [selected, batchProcessing, articles]);
+
+  const selectedArticles = useMemo(
+    () => articles.filter((a) => selected.has(a.id)),
+    [articles, selected],
+  );
+
+  const pinEstimate = useMemo(
+    () => estimatePinBytes(selectedArticles, { level: "full", voice: ttsFullSelector }),
+    [selectedArticles, ttsFullSelector],
+  );
+
+  /**
+   * Green without blue: the server has narration in the current voice, but this
+   * device doesn't have a copy. Downloading is the only thing left to do, so
+   * this is the one case where a bare "Pin" is the right control — everywhere
+   * else the combined TTS+Pin is what the reader actually wants.
+   */
+  const pinReadyArticles = useMemo(
+    () => selectedArticles.filter(
+      (a) => a.ttsFiles?.[fullTtsKey]?.verified !== false
+        && !!a.ttsFiles?.[fullTtsKey] && !pinnedIds.has(a.id),
+    ),
+    [selectedArticles, fullTtsKey, pinnedIds],
+  );
+
+  const pinReadyEstimate = useMemo(
+    () => estimatePinBytes(pinReadyArticles, { level: "full", voice: ttsFullSelector }),
+    [pinReadyArticles, ttsFullSelector],
+  );
+
+  const handlePinSelected = useCallback(async () => {
+    if (pinReadyArticles.length === 0 || batchProcessing) return;
+    setBatchProcessing(true);
+    const list = pinReadyArticles;
+    let processed = 0;
+    let failed = 0;
+    let bytes = 0;
+    const warnings: string[] = [];
+    setProgress({
+      kind: "pin", total: list.length, done: 0, current: list[0].title,
+      startedAt: Date.now(), processed: 0, skipped: 0, failed: 0, finished: false, summary: null,
+    });
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      setProgress((p) => p && { ...p, current: a.title, done: i });
+      try {
+        const res = await pinArticle(a, {
+          level: "full",
+          voice: ttsFullSelector,
+          onProgress: (step) => setPinStep({ id: a.id, step }),
+        });
+        bytes += res.bytes;
+        // A pin with text and timings but no audio is still a partial win, so
+        // count it as done and surface the shortfall rather than failing it.
+        if (res.warnings.length) warnings.push(`${a.title}: ${res.warnings.join("; ")}`);
+        processed++;
+      } catch (err) {
+        failed++;
+        warnings.push(`${a.title}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      setProgress((p) => p && { ...p, done: i + 1, processed, failed });
+    }
+    setPinStep(null);
+    if (warnings.length) console.warn("Pin warnings:", warnings);
+    setProgress((p) => p && {
+      ...p, finished: true, current: null,
+      summary: `Pinned ${processed}/${list.length} · ${fmtBytes(bytes)} on device`
+        + (failed > 0 ? ` · ${failed} failed (see console)` : ""),
+    });
+    setSelected(new Set());
+    refreshPins();
+    setBatchProcessing(false);
+    setTimeout(() => setProgress(null), 10000);
+  }, [pinReadyArticles, batchProcessing, ttsFullSelector, refreshPins]);
+
+  const handleUnpinSelected = useCallback(async () => {
+    if (selectedArticles.length === 0 || batchProcessing) return;
+    setBatchProcessing(true);
+    for (const a of selectedArticles) {
+      try {
+        // All voices and levels: "free the space" must not leave behind a copy
+        // pinned under a previously-selected voice.
+        await unpinArticleAll(a.id);
+      } catch (err) {
+        console.error(`Unpin failed for ${a.id}:`, err);
+      }
+    }
+    setSelected(new Set());
+    refreshPins();
+    setBatchProcessing(false);
+  }, [selectedArticles, batchProcessing, refreshPins]);
+
+  const openUnpinConfirm = useCallback(async (article: Article) => {
+    const pins = (await getPins()).filter((p) => p.articleId === article.id);
+    const bytes = pins.reduce((sum, p) => sum + (p.bytes || 0), 0);
+    setConfirmUnpin({ article, bytes });
+  }, []);
+
+  /**
+   * The headline batch action: make each selected article *listenable offline*.
+   *
+   * Wanting one half without the other is the unusual case — a pin with no
+   * audio can't be played on a plane, and server-side TTS you haven't
+   * downloaded disappears the moment you lose signal. So TTS and pin run as one
+   * step per article, in that order, and an article only shows both dots when
+   * both halves landed.
+   *
+   * The two halves live in different places, though, so they're driven
+   * differently. Narration is *server* work: it goes to a durable queue, so
+   * this returns in well under a second and the articles get generated whether
+   * or not this page is still open. Pinning is *device* work — the bytes have
+   * to land here — so it runs opportunistically as each job reports ready, and
+   * resumes on the next app open if this one is interrupted.
+   */
+  const handleTtsAndPin = useCallback(async () => {
+    if (selectedArticles.length === 0 || batchProcessing) return;
+    setBatchProcessing(true);
+    setQueueError(null);
+    const ids = selectedArticles.map((a) => a.id);
+    try {
+      const res = await enqueueNarration(ids, ttsFullSelector);
+      if (res.errors.length) console.warn("enqueueNarration:", res.errors);
+      setTracked(res.articleIds.length > 0 ? res.articleIds : ids);
+      setSelected(new Set());
+    } catch (err) {
+      console.error("enqueueNarration failed:", err);
+      setQueueError(err instanceof Error ? err.message : String(err));
+    }
+    setBatchProcessing(false);
+  }, [selectedArticles, batchProcessing, ttsFullSelector]);
+
+  /**
+   * Download whatever the queue has finished. Deliberately driven by job state
+   * rather than by the batch that started it: reopening the app re-runs this
+   * against the tracked list, so articles narrated while the tab was closed
+   * still land on the device without anyone pressing anything.
+   */
+  const autoPinningRef = useRef(false);
+  useEffect(() => {
+    if (!online || tracked.length === 0 || autoPinningRef.current) return;
+    const ready = tracked.filter((id) => {
+      const s = narrationJobs[id]?.status;
+      return (s === "done" || s === "skipped") && !pinnedIds.has(id);
+    });
+    if (ready.length === 0) return;
+    autoPinningRef.current = true;
+    (async () => {
+      for (const id of ready) {
+        try {
+          // Re-read: the copy in `articles` predates the narration we queued,
+          // so its ttsFiles wouldn't have the audio URL we need.
+          const fresh = await fetchArticle(id);
+          if (!fresh) continue;
+          await pinArticle(fresh, {
+            level: "full",
+            voice: ttsFullSelector,
+            onProgress: (step) => setPinStep({ id, step }),
+          });
+        } catch (err) {
+          console.warn(`auto-pin failed for ${id}:`, err);
+        }
+      }
+      setPinStep(null);
+      refreshPins();
+      const refreshed = await fetchArticles().catch(() => null);
+      if (refreshed) setArticles(refreshed);
+      autoPinningRef.current = false;
+    })();
+  }, [narrationJobs, tracked, pinnedIds, online, ttsFullSelector, refreshPins]);
 
   const [sortMode, setSortMode] = useState(false);
   const [sortCriteria, setSortCriteria] = useState<SortCriterion[]>([
@@ -102,16 +490,53 @@ export default function ArticleList() {
   const [readFilter, setReadFilter] = useState<ReadFilter>("unread");
 
   const filtered = useMemo(() => {
-    if (readFilter === "all") return articles;
-    return articles.filter((a) =>
-      readFilter === "read" ? !!a.lastReadAt : !a.lastReadAt,
-    );
-  }, [articles, readFilter]);
+    let list = articles;
+    if (readFilter !== "all") {
+      list = list.filter((a) => (readFilter === "read" ? !!a.lastReadAt : !a.lastReadAt));
+    }
+    if (offlineOnly) list = list.filter((a) => pinnedIds.has(a.id));
+    return list;
+  }, [articles, readFilter, offlineOnly, pinnedIds]);
 
   const sorted = useMemo(
     () => sortArticles(filtered, sortCriteria),
     [filtered, sortCriteria],
   );
+
+  // --- Windowed rendering ------------------------------------------------
+  // The list is sorted and filtered client-side, so we keep every article in
+  // memory and page the *rendering* only. A server-side cursor would break
+  // sort-by-title / sort-by-lastread, and offline needs the whole set anyway.
+  const PAGE_SIZE = 25;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  // Any change to what's in the list, or its order, starts the window over.
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [readFilter, offlineOnly, sortCriteria]);
+
+  const visible = useMemo(
+    () => sorted.slice(0, visibleCount),
+    [sorted, visibleCount],
+  );
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || visibleCount >= sorted.length) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting) {
+          setVisibleCount((c) => Math.min(c + PAGE_SIZE, sorted.length));
+        }
+      },
+      // Extend a screen ahead so the next page is ready before it's reached.
+      { rootMargin: "800px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visibleCount, sorted.length]);
+
 
   const addSortField = useCallback((field: SortField) => {
     setSortCriteria((prev) => {
@@ -136,6 +561,8 @@ export default function ArticleList() {
 
   const triggerImageGeneration = useCallback((article: Article) => {
     if (article.imageUrl || triggeredRef.current.has(article.id)) return;
+    // Offline this callable just hangs; don't burn the one-shot ref on it.
+    if (!navigator.onLine) return;
     triggeredRef.current.add(article.id);
 
     setGeneratingImages((prev) => new Set(prev).add(article.id));
@@ -158,17 +585,37 @@ export default function ArticleList() {
       });
   }, []);
 
+  // Only generate images for cards actually rendered. This used to fire one
+  // callable per article on every list load — 500+ of them.
+  useEffect(() => {
+    for (const article of visible) triggerImageGeneration(article);
+  }, [visible, triggerImageGeneration]);
+
   useEffect(() => {
     fetchArticles()
-      .then((fetched) => {
-        setArticles(fetched);
-        for (const article of fetched) {
-          triggerImageGeneration(article);
-        }
-      })
+      .then(setArticles)
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [triggerImageGeneration]);
+  }, []);
+
+  // Warm the Firestore cache with recent article text so unpinned articles
+  // stay readable offline. Idle-deferred so it never competes with first
+  // render; the function itself enforces one pass per session plus the
+  // online/Save-Data/concurrency guardrails.
+  useEffect(() => {
+    if (articles.length === 0 || !navigator.onLine) return;
+    const run = () => { void prefetchRecentArticleTexts(articles); };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (w.requestIdleCallback) {
+      const handle = w.requestIdleCallback(run, { timeout: 8000 });
+      return () => w.cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(run, 8000);
+    return () => window.clearTimeout(timer);
+  }, [articles]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -187,11 +634,7 @@ export default function ArticleList() {
         );
       }
       if (result.added.length > 0) {
-        const refreshed = await fetchArticles();
-        setArticles(refreshed);
-        for (const article of refreshed) {
-          triggerImageGeneration(article);
-        }
+        setArticles(await fetchArticles());
       }
       if (result.errors.length > 0) {
         console.error("Sync errors:", result.errors);
@@ -237,11 +680,7 @@ export default function ArticleList() {
         }
       }
 
-      const refreshed = await fetchArticles();
-      setArticles(refreshed);
-      for (const article of refreshed) {
-        triggerImageGeneration(article);
-      }
+      setArticles(await fetchArticles());
       setBulkStatus(`Done! Imported ${totalAdded} articles across ${batch} batch(es).`);
     } catch (err) {
       console.error("Bulk sync failed:", err);
@@ -274,9 +713,9 @@ export default function ArticleList() {
 
   return (
     <div className="page-container" style={{ paddingTop: "1.5rem", paddingBottom: "2rem" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", marginBottom: "1rem" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", marginBottom: "1rem", flexWrap: "wrap" }}>
         <h2 className="font-sans font-bold" style={{ fontSize: "1.25rem" }}>Reading List</h2>
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
           <button
             onClick={() => setReadFilter((p) => FILTER_CYCLE[(FILTER_CYCLE.indexOf(p) + 1) % FILTER_CYCLE.length])}
             className={`inline-flex items-center gap-1 rounded-lg font-medium cursor-pointer transition-all ${
@@ -306,8 +745,26 @@ export default function ArticleList() {
             Sort
           </button>
           <button
+            onClick={() => setOfflineOnly((p) => {
+              // "Show me what's on this device" should mean exactly that. Left
+              // composed with the default Unread filter, a pinned article you
+              // already started listening to vanishes — which reads as data loss.
+              if (!p) setReadFilter("all");
+              return !p;
+            })}
+            title="Show only articles pinned to this device"
+            className={`inline-flex items-center gap-1 rounded-lg font-medium cursor-pointer transition-all ${
+              offlineOnly
+                ? "bg-(--color-accent) dark:bg-(--color-dark-accent) text-white"
+                : "bg-(--color-surface-dim) dark:bg-(--color-dark-surface) hover:opacity-80"
+            }`}
+            style={{ padding: "0.375rem 0.625rem", fontSize: "0.75rem" }}
+          >
+            ▣ {pinnedIds.size > 0 ? `On device (${pinnedIds.size})` : "On device"}
+          </button>
+          <button
             onClick={handleSync}
-            disabled={syncing}
+            disabled={syncing || !online}
             className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
             style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
           >
@@ -315,12 +772,60 @@ export default function ArticleList() {
           </button>
           <button
             onClick={handleBulkSync}
-            disabled={syncing}
+            disabled={syncing || !online}
             className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
             style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
           >
             Backfill 100
           </button>
+          {selected.size > 0 && (
+            <>
+              <button
+                onClick={handleTtsAndPin}
+                disabled={batchProcessing || !online}
+                title={online
+                  ? "Narrate in the current voice, then download it to this device"
+                  : "This needs a connection"}
+                className="inline-flex items-center bg-(--color-accent) dark:bg-(--color-dark-accent) text-white rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
+              >
+                ▣ TTS + Pin ({selected.size}){pinEstimate > 0 ? ` · ≈${fmtBytes(pinEstimate)}` : ""}
+              </button>
+              {pinReadyArticles.length > 0 && (
+                <button
+                  onClick={handlePinSelected}
+                  disabled={batchProcessing || !online}
+                  title={online
+                    ? "Already narrated — just download to this device"
+                    : "Pinning needs a connection"}
+                  className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                  style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
+                >
+                  ▣ Pin only ({pinReadyArticles.length})
+                  {pinReadyEstimate > 0 ? ` · ≈${fmtBytes(pinReadyEstimate)}` : ""}
+                </button>
+              )}
+              {selectedArticles.some((a) => pinnedIds.has(a.id)) && (
+                <button
+                  onClick={handleUnpinSelected}
+                  disabled={batchProcessing}
+                  title="Delete the on-device copies and free the space"
+                  className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                  style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
+                >
+                  Unpin
+                </button>
+              )}
+              <button
+                onClick={handleBatchReprocess}
+                disabled={batchProcessing || !online}
+                className="inline-flex items-center bg-(--color-accent) dark:bg-(--color-dark-accent) text-white rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
+              >
+                Reprocess ({selected.size})
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -343,6 +848,145 @@ export default function ArticleList() {
           {bulkStatus}
         </div>
       )}
+
+      {/* Narration queue status. Driven by server job docs, so this survives a
+          reload and shows up on any device that's watching. */}
+      {queueError && (
+        <div
+          className="bg-(--color-surface-dim) dark:bg-(--color-dark-surface-dim) font-mono"
+          style={{ padding: "0.625rem 0.75rem", borderRadius: "0.5rem", fontSize: "0.7rem", marginBottom: "0.75rem", color: "#f87171" }}
+          role="alert"
+        >
+          Couldn’t queue narration: {queueError}
+        </div>
+      )}
+      {tracked.length > 0 && (
+        <div
+          className="bg-(--color-surface-dim) dark:bg-(--color-dark-surface-dim) font-mono"
+          style={{ padding: "0.625rem 0.75rem", borderRadius: "0.5rem", fontSize: "0.7rem", marginBottom: "0.75rem" }}
+          role="status"
+          aria-live="polite"
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            {queueStats.settled ? (
+              <span style={{ color: queueStats.failed > 0 ? "#f87171" : "#22c55e", flexShrink: 0 }}>
+                {queueStats.failed > 0 ? "!" : "✓"}
+              </span>
+            ) : (
+              <svg
+                className="animate-spin"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                style={{ width: "0.85rem", height: "0.85rem", flexShrink: 0 }}
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeWidth="3" opacity="0.25" />
+                <path d="M12 2a10 10 0 0 1 10 10" fill="none" stroke="currentColor" strokeWidth="3" />
+              </svg>
+            )}
+            <span style={{ flex: "1 1 0%", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {queueStats.settled
+                ? `Narration done · ${queueStats.done}/${queueStats.total} · ${queueStats.pinned} on this device`
+                : `Narrating ${queueStats.done}/${queueStats.total}`}
+              {!queueStats.settled && queueStats.running ? ` → ${queueStats.running.title}` : ""}
+              {queueStats.failed > 0 ? ` · ${queueStats.failed} failed` : ""}
+            </span>
+            <button
+              onClick={() => { setTracked([]); setQueueError(null); }}
+              className="hover:opacity-80 transition-opacity"
+              style={{ flexShrink: 0, cursor: "pointer", opacity: 0.6, background: "none", border: "none", color: "inherit", fontSize: "0.7rem" }}
+              title="Stop tracking this batch here (the queue keeps running)"
+            >
+              ×
+            </button>
+          </div>
+          {!queueStats.settled && (
+            <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ marginTop: "0.3rem", opacity: 0.7 }}>
+              running on the server — you can close this page; downloads finish when you come back
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Batch processing status */}
+      {progress && (() => {
+        const verb = progress.kind === "reprocess" ? "Reprocessing"
+          : progress.kind === "pin" ? "Pinning"
+          : progress.kind === "ttspin" ? "Narrating + downloading"
+          : "Generating TTS";
+        const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
+        const elapsed = fmtElapsed(Date.now() - progress.startedAt);
+        const slow = !progress.finished && Date.now() - progress.startedAt > 25000;
+        return (
+          <div
+            className="bg-(--color-surface-dim) dark:bg-(--color-dark-surface-dim) font-mono"
+            style={{ padding: "0.625rem 0.75rem", borderRadius: "0.5rem", fontSize: "0.7rem", marginBottom: "0.75rem" }}
+            role="status"
+            aria-live="polite"
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.4rem" }}>
+              {progress.finished ? (
+                <span style={{ color: "#22c55e", flexShrink: 0 }}>✓</span>
+              ) : (
+                <svg
+                  className="animate-spin"
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  style={{ width: "0.85rem", height: "0.85rem", flexShrink: 0 }}
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeWidth="3" opacity="0.25" />
+                  <path d="M22 12a10 10 0 0 0-10-10" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+                </svg>
+              )}
+              <span className="text-(--color-ink) dark:text-(--color-dark-ink)" style={{ fontWeight: 600 }}>
+                {progress.finished
+                  ? progress.summary
+                  : `${verb} ${Math.min(progress.done + 1, progress.total)}/${progress.total}`}
+              </span>
+              <span style={{ marginLeft: "auto", flexShrink: 0 }} className="text-(--color-muted) dark:text-(--color-dark-muted)">
+                {elapsed}
+              </span>
+            </div>
+
+            {/* Progress bar */}
+            <div
+              style={{ height: "0.3rem", borderRadius: "9999px", overflow: "hidden", background: "rgba(128,128,128,0.2)" }}
+              role="progressbar"
+              aria-valuenow={progress.done}
+              aria-valuemin={0}
+              aria-valuemax={progress.total}
+            >
+              <div
+                className="bg-(--color-accent) dark:bg-(--color-dark-accent)"
+                style={{ height: "100%", width: `${pct}%`, transition: "width 0.3s ease" }}
+              />
+            </div>
+
+            {/* Current item + running tally */}
+            <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ marginTop: "0.4rem", display: "flex", justifyContent: "space-between", gap: "0.75rem" }}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                {progress.finished
+                  ? ""
+                  : progress.current
+                    ? `→ ${progress.current}`
+                    : ""}
+              </span>
+              <span style={{ flexShrink: 0 }}>
+                {progress.kind === "tts" || progress.kind === "ttspin"
+                  ? `${progress.processed} done · ${progress.skipped} skip · ${progress.failed} fail`
+                  : `${progress.processed} done · ${progress.failed} fail`}
+              </span>
+            </div>
+
+            {slow && (
+              <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ marginTop: "0.3rem", opacity: 0.7 }}>
+                still working — large PDFs can take ~a minute each; this is normal.
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Sort breadcrumbs */}
       {sortCriteria.length > 0 && (
@@ -372,11 +1016,19 @@ export default function ArticleList() {
 
       {articles.length === 0 ? (
         <p className="text-(--color-muted) dark:text-(--color-dark-muted) text-center py-16">
-          No articles yet. Add PDFs to your Drive folder and tap Update.
+          {online
+            ? "No articles yet. Add PDFs to your Drive folder and tap Update."
+            : "Offline, and no reading list is cached on this device yet."}
+        </p>
+      ) : sorted.length === 0 ? (
+        <p className="text-(--color-muted) dark:text-(--color-dark-muted) text-center py-16">
+          {offlineOnly
+            ? "Nothing is pinned to this device yet. Select articles and tap Pin."
+            : "No articles match this filter."}
         </p>
       ) : (
         <div style={{ display: "grid", gap: "0.75rem" }}>
-          {sorted.map((article) => (
+          {visible.map((article) => (
             <div
               key={article.id}
               role={sortMode ? undefined : "link"}
@@ -384,18 +1036,76 @@ export default function ArticleList() {
               onClick={() => { if (!sortMode) navigate(`/article/${article.id}`); }}
               onKeyDown={(e) => { if (!sortMode && e.key === "Enter") navigate(`/article/${article.id}`); }}
               className={`group rounded-xl bg-(--color-surface) dark:bg-(--color-dark-surface) border border-(--color-border) dark:border-(--color-dark-border) hover:border-(--color-accent) dark:hover:border-(--color-dark-accent) transition-colors ${sortMode ? "" : "cursor-pointer"}`}
-              style={{ padding: "0.75rem", overflow: "hidden" }}
+              style={{
+                padding: "0.75rem",
+                overflow: "hidden",
+                // Offline, an unpinned card will render its cached text at best
+                // and won't play at all. Say so before the tap, not after.
+                opacity: !online && !pinnedIds.has(article.id) ? 0.45 : 1,
+              }}
+              title={!online && !pinnedIds.has(article.id) ? "Not pinned to this device" : undefined}
             >
-                <div style={{ display: "flex", gap: "0.75rem", overflow: "hidden" }}>
-                  {article.imageUrl ? (
-                    <img
-                      src={article.imageUrl}
-                      alt=""
-                      className={`card-thumb ${article.imageDark ? "ai-img-invert" : "ai-img-invert-light"}`}
-                    />
-                  ) : generatingImages.has(article.id) ? (
-                    <div className="card-thumb bg-(--color-surface-dim) dark:bg-(--color-dark-surface-dim) animate-pulse" />
-                  ) : null}
+                <div style={{ display: "flex", gap: "0.75rem", overflow: "hidden", alignItems: "stretch" }}>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", flexShrink: 0, justifyContent: "center", gap: "0.5rem" }}>
+                    {article.imageUrl ? (
+                      <img
+                        src={article.imageUrl}
+                        alt=""
+                        className={`card-thumb ${article.imageDark ? "ai-img-invert" : "ai-img-invert-light"}`}
+                      />
+                    ) : generatingImages.has(article.id) ? (
+                      <div className="card-thumb bg-(--color-surface-dim) dark:bg-(--color-dark-surface-dim) animate-pulse" />
+                    ) : null}
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(article.id)}
+                        onChange={(e) => toggleSelect(article.id, e)}
+                        onClick={(e) => e.stopPropagation()}
+                        style={{ width: "0.85rem", height: "0.85rem", cursor: "pointer", accentColor: "var(--color-accent)" }}
+                      />
+                      {(() => {
+                        const entry = article.ttsFiles?.[fullTtsKey];
+                        // verified === false: audio exists but failed the
+                        // post-narration check — show as not processed so it
+                        // stays re-requestable instead of green-but-broken.
+                        const ttsReady = !!entry && entry.verified !== false;
+                        return (
+                          <span
+                            title={ttsReady ? "Pre-processed: full TTS + highlighting ready" : "Not pre-processed yet"}
+                            style={{
+                              width: "0.5rem",
+                              height: "0.5rem",
+                              borderRadius: "9999px",
+                              flexShrink: 0,
+                              backgroundColor: ttsReady ? "#22c55e" : "transparent",
+                              border: ttsReady ? "none" : "1px solid rgba(128,128,128,0.4)",
+                              boxShadow: ttsReady ? "0 0 4px rgba(34,197,94,0.7)" : "none",
+                            }}
+                          />
+                        );
+                      })()}
+                      {pinnedIds.has(article.id) && (
+                        <button
+                          onClick={(e) => { e.stopPropagation(); openUnpinConfirm(article); }}
+                          title="On this device — tap to remove the download and free the space"
+                          aria-label="Remove this article's download from this device"
+                          className="text-(--color-accent) dark:text-(--color-dark-accent) hover:opacity-70 transition-opacity"
+                          style={{ fontSize: "0.7rem", lineHeight: 1, cursor: "pointer", background: "none", border: "none", padding: "0.1rem" }}
+                        >
+                          ▣
+                        </button>
+                      )}
+                    </div>
+                    {pinStep?.id === article.id && (
+                      <span
+                        className="text-(--color-muted) dark:text-(--color-dark-muted) font-mono"
+                        style={{ fontSize: "0.55rem" }}
+                      >
+                        {pinStep.step}…
+                      </span>
+                    )}
+                  </div>
                   <div style={{ minWidth: 0, flex: "1 1 0%", overflow: "hidden" }}>
                     <h3
                       className={`font-sans font-semibold card-title group-hover:text-(--color-accent) dark:group-hover:text-(--color-dark-accent) transition-colors ${sortableClass}`}
@@ -403,6 +1113,14 @@ export default function ArticleList() {
                       onClick={(e) => sortableClick(e, "title")}
                     >
                       {article.title}
+                      {(article.status === "processing" || article.status === "failed") && (
+                        <span
+                          className="text-(--color-muted) dark:text-(--color-dark-muted) font-mono"
+                          style={{ fontSize: "0.6rem", fontWeight: 400, marginLeft: "0.5rem" }}
+                        >
+                          {article.status === "processing" ? "processing…" : "processing failed"}
+                        </span>
+                      )}
                     </h3>
                     {(article.sourceUrl || article.driveUrl) && (
                       <p
@@ -460,6 +1178,14 @@ export default function ArticleList() {
                           uploaded {fmtDateTime(article.uploadedAt)}
                         </span>
                         <span style={{ opacity: 0.4 }}>|</span>
+                        {(() => {
+                          const earWc = (article.earText || article.hearText || article.fullText || "").split(/\s+/).filter(Boolean).length;
+                          const num = fmtWordCount(earWc);
+                          const den = article.pdfWordCount ? fmtWordCount(article.pdfWordCount) : null;
+                          const ts = fmtDateTime(article.processedAt);
+                          return <span>processed {num}{den ? `/${den}` : ""} {article.eyesSource === "html" ? "html" : "text"} {ts}</span>;
+                        })()}
+                        <span style={{ opacity: 0.4 }}>|</span>
                         <span
                           className={sortableClass}
                           onClick={(e) => sortableClick(e, "lastread")}
@@ -501,6 +1227,13 @@ export default function ArticleList() {
                         >
                           up {fmtDateTime(article.uploadedAt)}
                         </span>
+                        {(() => {
+                          const earWc = (article.earText || article.hearText || article.fullText || "").split(/\s+/).filter(Boolean).length;
+                          const num = fmtWordCount(earWc);
+                          const den = article.pdfWordCount ? fmtWordCount(article.pdfWordCount) : null;
+                          const ts = fmtDateTime(article.processedAt);
+                          return <span>proc {num}{den ? `/${den}` : ""} {ts}</span>;
+                        })()}
                         <span
                           className={sortableClass}
                           onClick={(e) => sortableClick(e, "lastread")}
@@ -534,7 +1267,49 @@ export default function ArticleList() {
                 </div>
             </div>
           ))}
+
+          {/* Scroll sentinel: loads the next page only if you actually reach it. */}
+          {visibleCount < sorted.length && (
+            <div
+              ref={sentinelRef}
+              className="text-(--color-muted) dark:text-(--color-dark-muted) font-mono"
+              style={{ textAlign: "center", padding: "1rem 0", fontSize: "0.65rem" }}
+            >
+              {visible.length} of {sorted.length}
+              <button
+                onClick={() => setVisibleCount((c) => Math.min(c + PAGE_SIZE, sorted.length))}
+                className="hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)"
+                style={{ marginLeft: "0.5rem", cursor: "pointer", textDecoration: "underline", textUnderlineOffset: "2px" }}
+              >
+                load more
+              </button>
+            </div>
+          )}
         </div>
+      )}
+      {confirmUnpin && (
+        <ConfirmModal
+          title="Remove download?"
+          body={`“${confirmUnpin.article.title}”${
+            confirmUnpin.bytes > 0 ? `
+
+Frees ≈${fmtBytes(confirmUnpin.bytes)} on this device.` : ""
+          }
+The article stays in your library and can be downloaded again anytime.`}
+          confirmLabel="Remove"
+          destructive
+          onConfirm={async () => {
+            const id = confirmUnpin.article.id;
+            setConfirmUnpin(null);
+            try {
+              await unpinArticleAll(id);
+            } catch (err) {
+              console.error(`Unpin failed for ${id}:`, err);
+            }
+            refreshPins();
+          }}
+          onCancel={() => setConfirmUnpin(null)}
+        />
       )}
     </div>
   );

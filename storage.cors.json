@@ -1,0 +1,20 @@
+[
+  {
+    "origin": [
+      "https://your-project-id.web.app",
+      "https://your-project-id.firebaseapp.com",
+      "http://localhost:3000",
+      "http://localhost:4173"
+    ],
+    "method": ["GET", "HEAD"],
+    "maxAgeSeconds": 3600,
+    "responseHeader": [
+      "Content-Type",
+      "Content-Length",
+      "Content-Range",
+      "Accept-Ranges",
+      "Cache-Control",
+      "ETag"
+    ]
+  }
+]

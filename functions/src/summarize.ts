@@ -1,8 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
-import { GoogleGenAI } from "@google/genai";
 import { requireAllowedUser } from "./auth";
+import { chatCompletion } from "./openrouter";
 
 const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
@@ -17,7 +17,7 @@ const LEVEL_PROMPTS: Record<string, string> = {
 export const summarize = onCall(
   { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
   async (request) => {
-    await requireAllowedUser(request.auth);
+    const uid = await requireAllowedUser(request.auth);
 
     const { articleId, level } = request.data as {
       articleId: string;
@@ -36,37 +36,19 @@ export const summarize = onCall(
     }
 
     const article = snap.data()!;
-
     const existing = article.summaries?.[level];
     if (existing) {
       return { text: existing };
     }
 
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey.value() });
-    const response = await ai.models.generateContent({
-      model: "gemini-3-flash-preview",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: `${LEVEL_PROMPTS[level]}\n\n---\n\n${article.fullText}`,
-            },
-          ],
-        },
-      ],
-      config: {
-        temperature: 0.3,
-        maxOutputTokens: 8192,
-      },
-    });
+    const text = await chatCompletion(
+      uid,
+      [{ role: "user", content: `${LEVEL_PROMPTS[level]}\n\n---\n\n${article.fullText}` }],
+      "text",
+      { temperature: 0.3, max_tokens: 8192 },
+    );
 
-    const text = response.text || "";
-
-    await articleRef.update({
-      [`summaries.${level}`]: text,
-    });
-
+    await articleRef.update({ [`summaries.${level}`]: text });
     return { text };
   },
 );
@@ -79,7 +61,7 @@ const EXTRAPOLATE_PROMPTS = {
 export const extrapolate = onCall(
   { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
   async (request) => {
-    await requireAllowedUser(request.auth);
+    const uid = await requireAllowedUser(request.auth);
 
     const { articleId, direction } = request.data as {
       articleId: string;
@@ -87,10 +69,7 @@ export const extrapolate = onCall(
     };
 
     if (!articleId || !["before", "after"].includes(direction)) {
-      throw new HttpsError(
-        "invalid-argument",
-        "Valid articleId and direction required.",
-      );
+      throw new HttpsError("invalid-argument", "Valid articleId and direction required.");
     }
 
     const db = admin.firestore();
@@ -101,31 +80,16 @@ export const extrapolate = onCall(
     }
 
     const article = snap.data()!;
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey.value() });
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3-flash-preview",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: `${EXTRAPOLATE_PROMPTS[direction]}\n\n---\n\n${article.fullText}`,
-            },
-          ],
-        },
-      ],
-      config: {
-        temperature: 0.7,
-        maxOutputTokens: 4096,
-      },
-    });
-
-    const text = response.text || "";
+    const text = await chatCompletion(
+      uid,
+      [{ role: "user", content: `${EXTRAPOLATE_PROMPTS[direction]}\n\n---\n\n${article.fullText}` }],
+      "text",
+      { temperature: 0.7, max_tokens: 4096 },
+    );
 
     await articleRef.update({
-      [`extrapolations.${direction}`]:
-        admin.firestore.FieldValue.arrayUnion(text),
+      [`extrapolations.${direction}`]: admin.firestore.FieldValue.arrayUnion(text),
     });
 
     return { text };

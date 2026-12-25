@@ -91,6 +91,24 @@ body {
   color: var(--color-dark-muted);
 }
 
+/* cleanr ears: references appendix (lifted meta, not part of the spoken body) */
+.article-prose .ears-meta {
+  margin-top: 2.5em;
+  font-size: 0.85em;
+  color: var(--color-muted);
+}
+.dark .article-prose .ears-meta { color: var(--color-dark-muted); }
+.article-prose .ears-meta ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+}
+.article-prose .ears-meta li { margin-bottom: 0.6em; line-height: 1.5; }
+.article-prose .ears-meta .ears-meta-cites {
+  font-style: italic;
+  opacity: 0.75;
+  margin-top: 0.2em;
+}
+
 .article-prose p {
   margin-bottom: 1.25em;
 }
@@ -239,6 +257,19 @@ body {
   box-shadow: 0 0 0 2px rgba(252, 165, 165, 1);
   transform: scale(1.1);
   cursor: pointer;
+}
+
+/* CacheControls: spinner + subtle pulse while a cache item is busy */
+.cache-spin {
+  animation: synced-spin 1s linear infinite;
+  transform-origin: 50% 50%;
+}
+@keyframes cache-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+.cache-item-busy {
+  animation: cache-pulse 1.2s ease-in-out infinite;
 }
 
 /* SyncedHtml: active sentence pulsing dot */
