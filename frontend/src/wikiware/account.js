@@ -44,10 +44,10 @@ function gatewayWindow(address, { changed, closed, problem }) {
     if (data.type === 'bw-failed' && !data.id) { const words = String(data.say || 'This site was not allowed to ask.').slice(0, 200); if (!ready && data.kind !== 'denied') problem(words); return end(words); }
     const one = waiting.get(data.id);
     if (!one) return;
-    if (data.type === 'bw-progress') { doing = typeof data.plan === 'string' && data.plan ? `${data.plan.slice(0, 40)} is ${data.state === 'queued' ? 'next' : 'working on it'}` : ''; changed(); return; }
+    if (data.type === 'bw-progress') { if (data.council) one.heard?.(data.council); doing = typeof data.plan === 'string' && data.plan ? `${data.plan.slice(0, 40)} is ${data.state === 'queued' ? 'next' : 'working on it'}` : ''; changed(); return; }
     if (data.type !== 'bw-answer' && data.type !== 'bw-failed') return;
     waiting.delete(data.id); doing = ''; changed();
-    if (data.type === 'bw-answer' && typeof data.text === 'string') one.yes({ text: data.text, by: String(data.by || '').slice(0, 80) });
+    if (data.type === 'bw-answer' && typeof data.text === 'string') one.yes({ text: data.text, by: String(data.by || '').slice(0, 80), ...(data.council ? { council: data.council } : {}) });
     else one.no(new Error(String(data.say || 'No answer came.').slice(0, 400)));
   }
   addEventListener('message', hear);
@@ -55,12 +55,16 @@ function gatewayWindow(address, { changed, closed, problem }) {
   return {
     get ready() { return ready; },
     get doing() { return doing; },
-    async put(prompt) {
+    /** `ais`: how many of their plans to ask, up to three, which then grade each other. `heard` gets how far they are, `stop` (an AbortSignal) ends it. */
+    async put(prompt, { ais = 1, heard, stop } = {}) {
       if (!ready) win.focus();
       await opened;
       if (over) throw new Error(over);
       const id = `${Date.now()}-${count += 1}`;
-      return new Promise((yes, no) => { waiting.set(id, { yes, no }); say({ type: 'bw-ask', id, prompt }); });
+      return new Promise((yes, no) => {
+        waiting.set(id, { yes, no, heard }); say({ type: 'bw-ask', id, prompt, ...(ais > 1 ? { ais } : {}) });
+        stop?.addEventListener('abort', () => say({ type: 'bw-stop', id }), { once: true });
+      });
     },
     close() { end('The question was stopped.'); win.close(); },
   };
@@ -135,6 +139,8 @@ function ownAccount({ label, copilot = null, free = true, gateway = null, back =
     get on() { return !!plans || state.signedIn; },
     /** Whether the gateway's window answers now, so that there is no pass to lend. */
     get plans() { return !!plans; },
+    /** Whether it can be asked already: the person has signed in and allowed this site there. */
+    get ready() { return !!plans?.ready; },
     get busy() { return busy; },
     get using() { return plans ? 'your own subscriptions' : who(state.provider).on; },
     get state() { return state; },
@@ -192,6 +198,11 @@ function ownAccount({ label, copilot = null, free = true, gateway = null, back =
         answers.push(got.text); kept = data.kept || {}; by = got.by;
       }
     },
+    /**
+     * One question to several of the person's own plans, for a site that compares AIs: { text, by, council }. `council` is { stage, seats, answers, grades, writer? }
+     * as the gateway tells it (bloomwinnow, src/ask/protocol.ts). With one plan there is one answer and no grades.
+     */
+    council(prompt, how) { return plans ? plans.put(prompt, how) : Promise.reject(new Error(`${gateway.title}\u2019s window is closed.`)); },
     /** After an answer: what it cost, and what is left. */
     spent(cost) {
       if (plans) return;

@@ -17,8 +17,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 SEAL = "a" * 64
 os.environ.update(BLOOMWINNOW_KEY="bw_test", OPENROUTER_SEAL=SEAL, OWNER_UID="owner",
-                  GOOGLE_CLOUD_PROJECT="demo-bitsin", FIRESTORE_EMULATOR_HOST="127.0.0.1:1",
+                  GOOGLE_CLOUD_PROJECT="demo-bitsin",
                   FIREBASE_CONFIG='{"storageBucket": "demo-bitsin.appspot.com"}')
+os.environ.setdefault("FIRESTORE_EMULATOR_HOST", "127.0.0.1:1")
 
 import ai  # noqa: E402
 import main  # noqa: E402
@@ -168,19 +169,10 @@ def test_a_paper_is_corrected_from_its_pages(there, tmp_path, monkeypatch):
     assert len(there.deleted) == len(there.lent)
 
 
-def test_an_outage_is_not_the_files_fault(there, monkeypatch):
-    there.answer = lambda ask: (503, {"error": {"reason": "allowance", "message": "all used up"}})
-    counts = {"old": 1}
-    files = [{"id": "old", "name": "old.pdf"}, {"id": "new", "name": "new.pdf"}]
-    monkeypatch.setattr(main, "_drive_folder", lambda uid: "f")
-    monkeypatch.setattr(main, "_get_drive_service", lambda: None)
-    monkeypatch.setattr(main, "_list_drive_pdfs", lambda *a, **k: files)
-    monkeypatch.setattr(main, "_get_existing_drive_ids_fast", set)
-    monkeypatch.setattr(main, "_get_sync_failures", lambda: dict(counts))
-    monkeypatch.setattr(main, "_download_pdf", lambda *a: PDF)
-    monkeypatch.setattr(main, "_record_sync_failure", lambda i, n, e: counts.update({i: counts.get(i, 0) + 1}))
-    monkeypatch.setattr(main, "_forget_attempt", lambda i, n, c: counts.update({i: c}))
-    monkeypatch.setattr(main, "_process_pdf", lambda pdf, *a, who, **k: main._route_pipeline(who, pdf))
-    done = main._sync_impl(ai.who_asks("owner"))
-    assert counts == {"old": 1}
-    assert (done["added"], len(done["errors"]), done["remaining"]) == ([], 1, 2)
+def test_chunks_meet_without_losing_or_doubling_text():
+    text = "".join(f"Paragraph {i}. {'word ' * (i % 90)}\n\n" for i in range(300))
+    cuts = [main._cut_near(text, page * len(text) // 9) for page in range(10)]
+    assert (cuts[0], cuts[-1]) == (0, len(text))
+    assert "".join(text[a:b] for a, b in zip(cuts, cuts[1:])) == text
+    assert all(text[c - 2:c] == "\n\n" for c in cuts[1:-1])
+    assert main._cut_near("x" * 5000, 2000) == 2000

@@ -22,7 +22,7 @@ import base64
 import binascii
 import hmac
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode, urljoin
@@ -32,6 +32,7 @@ from firebase_functions.params import SecretParam
 from firebase_admin import initialize_app, firestore, storage, auth as fb_auth
 from firebase_admin import functions as fb_functions
 import google.auth
+from google.cloud.firestore_v1.base_query import FieldFilter
 from googleapiclient.discovery import build as build_service
 from googleapiclient.http import MediaIoBaseDownload
 import pymupdf
@@ -602,6 +603,16 @@ Return the COMPLETE edited Markdown, optimized for listening.\
 """
 
 
+def _cut_near(text: str, at: int, reach: int = 500) -> int:
+    """The paragraph break nearest to `at`. A chunk's end and the next one's start are the same cut, so no text is lost or doubled."""
+    if at <= 0 or at >= len(text):
+        return max(0, min(at, len(text)))
+    before = text.rfind("\n\n", max(0, at - reach), at)
+    after = text.find("\n\n", at, at + reach)
+    breaks = [b + 2 for b in (before, after) if b >= 0]
+    return min(breaks, key=lambda b: abs(b - at)) if breaks else at
+
+
 def _correct_chunk(who: ai.Who, pictures: list[bytes], raw_md_chunk: str) -> str:
     """Page pictures + raw markdown to a model for correction."""
     result = ai.ask(who, f"{_CORRECT_PROMPT}\n\n---\n\nMACHINE-EXTRACTED TEXT:\n\n{raw_md_chunk}", pictures)
@@ -781,18 +792,7 @@ def _run_deep_pipeline(
         end = min(start + MAX_PAGES_PER_CHUNK, page_count)
         print(f"[deep] Correcting pages {start+1}–{end}")
 
-        frac_s = start / page_count
-        frac_e = end / page_count
-        cs = int(frac_s * len(raw_md))
-        ce = int(frac_e * len(raw_md))
-        if cs > 0:
-            nl = raw_md.rfind("\n\n", 0, cs + 200)
-            if nl > cs - 500:
-                cs = nl + 2
-        if ce < len(raw_md):
-            nl = raw_md.find("\n\n", ce - 200)
-            if 0 < nl < ce + 500:
-                ce = nl
+        cs, ce = (_cut_near(raw_md, page * len(raw_md) // page_count) for page in (start, end))
         raw_chunk = raw_md[cs:ce]
 
         return _correct_chunk(who, _page_pictures(pdf_bytes, start, end), raw_chunk)
@@ -1249,33 +1249,67 @@ def _get_sync_failures() -> dict[str, int]:
     return {d.id: d.to_dict().get("count", 0) for d in docs}
 
 
-def _record_sync_failure(drive_file_id: str, file_name: str, error: str):
-    """Increment failure counter for a Drive file so it gets skipped later."""
+SYNC_BUSY = timedelta(minutes=31)  # longer than any sync function lives
+
+
+def _claim_file(drive_file_id: str, file_name: str) -> int:
+    """Counts a try and holds the file, so that a sync that starts meanwhile leaves it alone. 0: not to be tried now.
+    The count is written first, so a try that ends the whole function still counts."""
     db = firestore.client()
     ref = db.collection("syncFailures").document(drive_file_id)
-    snap = ref.get()
-    count = (snap.to_dict().get("count", 0) if snap.exists else 0) + 1
-    ref.set({
-        "count": count,
-        "fileName": file_name,
-        "lastError": error[:500],
-        "lastAttempt": firestore.SERVER_TIMESTAMP,
-    })
-    return count
+    now = datetime.now(timezone.utc)
+
+    @firestore.transactional
+    def claim(transaction) -> int:
+        had = ref.get(transaction=transaction).to_dict() or {}
+        count = had.get("count", 0)
+        if count >= MAX_SYNC_FAILURES or (had.get("busyUntil") or now) > now:
+            return 0
+        transaction.set(ref, {
+            "count": count + 1,
+            "fileName": file_name,
+            "lastError": "in_progress (possible OOM)",
+            "lastAttempt": firestore.SERVER_TIMESTAMP,
+            "busyUntil": now + SYNC_BUSY,
+        }, merge=True)
+        return count + 1
+
+    return claim(db.transaction())
 
 
-def _forget_attempt(drive_file_id: str, file_name: str, count: int):
-    ref = firestore.client().collection("syncFailures").document(drive_file_id)
-    if count:
-        ref.set({"count": count, "fileName": file_name, "lastAttempt": firestore.SERVER_TIMESTAMP})
-    else:
-        ref.delete()
+def _explain_sync_failure(drive_file_id: str, error: str):
+    """What went wrong with the try that _claim_file counted."""
+    firestore.client().collection("syncFailures").document(drive_file_id).update(
+        {"lastError": error[:500], "busyUntil": firestore.DELETE_FIELD})
+
+
+def _forget_attempt(drive_file_id: str, count: int):
+    """Takes back the try that _claim_file counted."""
+    firestore.client().collection("syncFailures").document(drive_file_id).update(
+        {"count": count - 1, "busyUntil": firestore.DELETE_FIELD})
 
 
 def _clear_sync_failure(drive_file_id: str):
     """Remove failure record after successful processing."""
     db = firestore.client()
     db.collection("syncFailures").document(drive_file_id).delete()
+
+
+def _asked_again(service, listed: set) -> list[dict]:
+    """Files to try whatever their age: those with { retry: true } in syncFailures. The listing shows only the newest."""
+    files = []
+    for doc in firestore.client().collection("syncFailures").where(
+            filter=FieldFilter("retry", "==", True)).stream():
+        if doc.id in listed or (doc.to_dict() or {}).get("count", 0) >= MAX_SYNC_FAILURES:
+            continue
+        try:
+            f = service.files().get(fileId=doc.id, fields="id,name,createdTime,description,trashed").execute()
+        except Exception as e:
+            print(f"[sync] {doc.id} was asked for again but can't be read: {e}")
+            continue
+        if not f.pop("trashed", False):
+            files.append(f)
+    return files
 
 
 def _drive_folder(uid: str) -> str:
@@ -1300,6 +1334,7 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
 
     files = _list_drive_pdfs(drive, folder_id, limit=scan_limit)
     print(f"[sync] Drive returned {len(files)} PDF(s)")
+    files += _asked_again(drive, {f["id"] for f in files})
 
     existing = _get_existing_drive_ids_fast()
     print(f"[sync] Already ingested: {len(existing)} articles")
@@ -1329,8 +1364,14 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
         if time.monotonic() - begun > SYNC_START_S:
             break
         print(f"[sync] Processing {i+1}/{len(new_files)}: {f['name'][:70]}")
-        # Record attempt *before* processing so OOM crashes still get tracked
-        _record_sync_failure(f["id"], f["name"], "in_progress (possible OOM)")
+        cnt = _claim_file(f["id"], f["name"])
+        if not cnt:
+            print("[sync] Another sync is reading it")
+            continue
+        if next(firestore.client().collection("articles").where(
+                filter=FieldFilter("driveFileId", "==", f["id"])).limit(1).stream(), None):
+            _clear_sync_failure(f["id"])  # another sync finished it since this one looked
+            continue
         try:
             pdf_bytes = _download_pdf(drive, f["id"])
             result = _process_pdf(
@@ -1342,12 +1383,12 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
             _clear_sync_failure(f["id"])
         except ai.Unavailable as e:
             # Not this file's fault: it keeps its count, and the next sync tries again.
-            _forget_attempt(f["id"], f["name"], failures.get(f["id"], 0))
+            _forget_attempt(f["id"], cnt)
             errors.append({"fileName": f["name"], "error": str(e)})
             print(f"[sync] Stopped, no AI can answer: {e}")
             break
         except Exception as e:
-            cnt = _record_sync_failure(f["id"], f["name"], str(e))
+            _explain_sync_failure(f["id"], str(e))
             errors.append({"fileName": f["name"], "error": str(e),
                            "failCount": cnt})
             print(f"[sync] ✗ Failed ({cnt}/{MAX_SYNC_FAILURES}): "
