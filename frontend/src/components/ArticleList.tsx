@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { fetchArticles, fetchArticle, syncDrive, bulkSync, generateArticleImage, updateLastRead, clearLastRead, reprocessArticle, getSettings, enqueueNarration, subscribeNarrationJobs } from "../services/api";
+import { fetchArticles, fetchArticle, syncDrive, bulkSync, updateLastRead, clearLastRead, reprocessArticle, getSettings, enqueueNarration, subscribeNarrationJobs } from "../services/api";
+import { NotNow, pictureInTurn } from "../services/pictures";
 import type { NarrationJob, NarrationStatus } from "../services/api";
 
 /** Survives reloads so an interrupted batch still finishes its downloads. */
 const TRACKED_KEY = "bitsin:narrationBatch";
-import type { Article } from "../types";
+import { voiceSuffix, type Article } from "../types";
 import { useOnline } from "../hooks/useOnline";
 import { fmtBytes } from "../services/cache";
 import {
@@ -132,17 +133,14 @@ export default function ArticleList() {
 
   const online = useOnline();
 
-  // The "pre-processed" green dot reflects whichever Full voice is selected:
-  // a custom voice caches under "full-full--{id}", the default under "gemini-full".
-  const [ttsFullSelector, setTtsFullSelector] = useState("");
-  const fullTtsKey = ttsFullSelector.startsWith("voice:")
-    ? `full-full--${ttsFullSelector.slice("voice:".length)}`
-    : "gemini-full";
-  useEffect(() => {
-    getSettings().then((s) => {
-      setTtsFullSelector(s.models?.ttsFull || "");
-    }).catch(() => {});
-  }, []);
+  // The voice picked in Settings; without one the browser reads with its own and there is no audio to make. The green dot shows
+  // articles whose audio in that voice is ready, or, with none picked, those with audio from before.
+  const [narrator, setNarrator] = useState("");
+  const narrationOf = useCallback(
+    (a: Article) => (narrator ? a.ttsFiles?.[`full-full${voiceSuffix(narrator)}`] : a.ttsFiles?.["full-full"] || a.ttsFiles?.["gemini-full"]),
+    [narrator],
+  );
+  useEffect(() => { getSettings().then((s) => setNarrator(s.narrator)).catch(() => {}); }, []);
 
   // --- Trip mode (offline pinning) --------------------------------------
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set());
@@ -320,8 +318,8 @@ export default function ArticleList() {
   );
 
   const pinEstimate = useMemo(
-    () => estimatePinBytes(selectedArticles, { level: "full", voice: ttsFullSelector }),
-    [selectedArticles, ttsFullSelector],
+    () => estimatePinBytes(selectedArticles, { level: "full", voice: narrator }),
+    [selectedArticles, narrator],
   );
 
   /**
@@ -331,16 +329,18 @@ export default function ArticleList() {
    * else the combined TTS+Pin is what the reader actually wants.
    */
   const pinReadyArticles = useMemo(
-    () => selectedArticles.filter(
-      (a) => a.ttsFiles?.[fullTtsKey]?.verified !== false
-        && !!a.ttsFiles?.[fullTtsKey] && !pinnedIds.has(a.id),
-    ),
-    [selectedArticles, fullTtsKey, pinnedIds],
+    () => selectedArticles.filter((a) => {
+      if (pinnedIds.has(a.id)) return false;
+      const audio = narrationOf(a);
+      // The browser's own voice needs no more than the text.
+      return audio ? audio.verified !== false : !narrator;
+    }),
+    [selectedArticles, narrationOf, narrator, pinnedIds],
   );
 
   const pinReadyEstimate = useMemo(
-    () => estimatePinBytes(pinReadyArticles, { level: "full", voice: ttsFullSelector }),
-    [pinReadyArticles, ttsFullSelector],
+    () => estimatePinBytes(pinReadyArticles, { level: "full", voice: narrator }),
+    [pinReadyArticles, narrator],
   );
 
   const handlePinSelected = useCallback(async () => {
@@ -361,7 +361,7 @@ export default function ArticleList() {
       try {
         const res = await pinArticle(a, {
           level: "full",
-          voice: ttsFullSelector,
+          voice: narrator,
           onProgress: (step) => setPinStep({ id: a.id, step }),
         });
         bytes += res.bytes;
@@ -386,7 +386,7 @@ export default function ArticleList() {
     refreshPins();
     setBatchProcessing(false);
     setTimeout(() => setProgress(null), 10000);
-  }, [pinReadyArticles, batchProcessing, ttsFullSelector, refreshPins]);
+  }, [pinReadyArticles, batchProcessing, narrator, refreshPins]);
 
   const handleUnpinSelected = useCallback(async () => {
     if (selectedArticles.length === 0 || batchProcessing) return;
@@ -433,7 +433,7 @@ export default function ArticleList() {
     setQueueError(null);
     const ids = selectedArticles.map((a) => a.id);
     try {
-      const res = await enqueueNarration(ids, ttsFullSelector);
+      const res = await enqueueNarration(ids, narrator);
       if (res.errors.length) console.warn("enqueueNarration:", res.errors);
       setTracked(res.articleIds.length > 0 ? res.articleIds : ids);
       setSelected(new Set());
@@ -442,7 +442,7 @@ export default function ArticleList() {
       setQueueError(err instanceof Error ? err.message : String(err));
     }
     setBatchProcessing(false);
-  }, [selectedArticles, batchProcessing, ttsFullSelector]);
+  }, [selectedArticles, batchProcessing, narrator]);
 
   /**
    * Download whatever the queue has finished. Deliberately driven by job state
@@ -468,7 +468,7 @@ export default function ArticleList() {
           if (!fresh) continue;
           await pinArticle(fresh, {
             level: "full",
-            voice: ttsFullSelector,
+            voice: narrator,
             onProgress: (step) => setPinStep({ id, step }),
           });
         } catch (err) {
@@ -481,7 +481,7 @@ export default function ArticleList() {
       if (refreshed) setArticles(refreshed);
       autoPinningRef.current = false;
     })();
-  }, [narrationJobs, tracked, pinnedIds, online, ttsFullSelector, refreshPins]);
+  }, [narrationJobs, tracked, pinnedIds, online, narrator, refreshPins]);
 
   const [sortMode, setSortMode] = useState(false);
   const [sortCriteria, setSortCriteria] = useState<SortCriterion[]>([
@@ -567,14 +567,14 @@ export default function ArticleList() {
 
     setGeneratingImages((prev) => new Set(prev).add(article.id));
 
-    generateArticleImage(article.id)
+    pictureInTurn(article.id)
       .then(({ imageUrl, imageDark }) => {
         setArticles((prev) =>
           prev.map((a) => (a.id === article.id ? { ...a, imageUrl, imageDark: imageDark ?? true } : a)),
         );
       })
       .catch((err) => {
-        console.error(`Image generation failed for ${article.id}:`, err);
+        if (!(err instanceof NotNow)) console.error(`Image generation failed for ${article.id}:`, err);
       })
       .finally(() => {
         setGeneratingImages((prev) => {
@@ -782,8 +782,10 @@ export default function ArticleList() {
             <>
               <button
                 onClick={handleTtsAndPin}
-                disabled={batchProcessing || !online}
-                title={online
+                disabled={batchProcessing || !online || !narrator}
+                title={!narrator
+                  ? "Your browser reads with its own voice. Pick another in Settings to make audio in bulk"
+                  : online
                   ? "Narrate in the current voice, then download it to this device"
                   : "This needs a connection"}
                 className="inline-flex items-center bg-(--color-accent) dark:bg-(--color-dark-accent) text-white rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
@@ -796,7 +798,7 @@ export default function ArticleList() {
                   onClick={handlePinSelected}
                   disabled={batchProcessing || !online}
                   title={online
-                    ? "Already narrated — just download to this device"
+                    ? "Nothing to narrate — just download to this device"
                     : "Pinning needs a connection"}
                   className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
@@ -1065,7 +1067,7 @@ export default function ArticleList() {
                         style={{ width: "0.85rem", height: "0.85rem", cursor: "pointer", accentColor: "var(--color-accent)" }}
                       />
                       {(() => {
-                        const entry = article.ttsFiles?.[fullTtsKey];
+                        const entry = narrationOf(article);
                         // verified === false: audio exists but failed the
                         // post-narration check — show as not processed so it
                         // stays re-requestable instead of green-but-broken.

@@ -8,41 +8,68 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/allowedUsers/$(request.auth.uid));
     }
 
-    function isShared(articleId) {
-      return get(/databases/$(database)/documents/articles/$(articleId)).data.shared == true;
+    // The allowlist opens bitsin, not anybody else's library.
+    function isMine(article) {
+      return request.auth != null && article.get('userId', null) == request.auth.uid;
+    }
+
+    function parent(articleId) {
+      return get(/databases/$(database)/documents/articles/$(articleId)).data;
     }
 
     match /articles/{articleId} {
       // Public read when the owner has flipped the share toggle on; the
       // article id is an unguessable 20-char Firestore id acting as the
-      // capability token. Writes stay allowlisted.
-      allow read: if isAllowedUser() || resource.data.shared == true;
-      allow write: if isAllowedUser();
+      // capability token, so shared articles can be opened but never listed.
+      allow get: if (resource == null && isAllowedUser())
+          || isMine(resource.data) || resource.data.get('shared', false) == true;
+      allow list: if isMine(resource.data);
+      allow create: if isAllowedUser() && isMine(request.resource.data);
+      allow update: if isAllowedUser() && isMine(resource.data) && isMine(request.resource.data);
+      allow delete: if isAllowedUser() && isMine(resource.data);
     }
 
     match /articles/{articleId}/ttsAudio/{level} {
-      allow read, write: if isAllowedUser();
+      allow read, write: if isAllowedUser() && isMine(parent(articleId));
     }
 
     match /articles/{articleId}/ttsSync/{level} {
-      allow read: if isAllowedUser() || isShared(articleId);
+      allow read: if isMine(parent(articleId)) || parent(articleId).get('shared', false) == true;
       allow write: if false;
     }
 
-    // Narration queue. The client watches these to render batch progress;
-    // only the queue functions (admin SDK, which bypasses rules) may write.
+    // Narration queue. The client watches its own jobs to render batch
+    // progress; only the queue functions (admin SDK, which bypasses rules)
+    // may write.
     match /ttsJobs/{articleId} {
-      allow read: if isAllowedUser();
+      allow read: if isAllowedUser() && resource.data.uid == request.auth.uid;
       allow write: if false;
     }
 
     match /settings/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+      allow read, write: if isAllowedUser() && request.auth.uid == uid;
     }
 
     match /allowedUsers/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
       allow write: if false;
     }
+
+    // Everybody who isn't on the allowlist: a library of their own, under
+    // their own id and apart from `articles`. The `reader` function
+    // (functions-visitor/) writes it, within its limits. From the browser only
+    // the reading marks change.
+    match /visitors/{uid}/{rest=**} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+    }
+    match /visitors/{uid}/articles/{articleId} {
+      allow update: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastReadAt', 'place'])
+          && (request.resource.data.get('lastReadAt', null) == null || request.resource.data.lastReadAt is timestamp)
+          && (request.resource.data.get('place', null) == null || request.resource.data.place is int);
+    }
+
+    // Anything not named here, such as the prompt box's own records and the
+    // limits, is closed to every browser.
   }
 }

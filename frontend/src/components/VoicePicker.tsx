@@ -1,10 +1,12 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useLayoutEffect } from "react";
 import { voiceSuffix, type TtsFileMeta } from "../types";
 
 export interface VoiceOption {
-  /** "voice:{id}" for a custom clone, or a built-in TTS model id. */
+  /** "browser" (its own voice), "saved" (audio from before voices had names), "voice:{id}" or "model:{id}". */
   selector: string;
   label: string;
+  /** What making this article's audio would cost, about. */
+  cost?: string;
   isDefault?: boolean;
 }
 
@@ -12,17 +14,16 @@ interface Props {
   level: string;
   ttsFiles?: Record<string, TtsFileMeta>;
   voices: VoiceOption[];
-  /** Resolved active selector (article.activeFullVoice ?? settings default). */
   activeVoice: string;
   publicView: boolean;
   /** Selectors with an in-flight generation. */
   generatingVoices?: Record<string, boolean>;
   onSelect: (selector: string) => void;
-  /** Owner-only. Omit to render Generate as pending/disabled. */
   onGenerate?: (selector: string) => void;
   /** Active voice has audio but no word-timing sync yet (STT is non-fatal). */
   activeNeedsSync?: boolean;
   onRetrySync?: () => void;
+  problem?: string;
 }
 
 /** The stored full-TTS audio for a given voice selector, if any. */
@@ -34,7 +35,7 @@ export function voiceAudio(
   if (!files) return undefined;
   const suffix = voiceSuffix(selector);
   if (suffix) return files[`full-${level}${suffix}`];
-  // Built-in/default voice: modern `full-` key or the legacy `gemini-` alias.
+  // Audio from before voices had names: modern `full-` key or the legacy `gemini-` alias.
   return files[`full-${level}`] || files[`gemini-${level}`];
 }
 
@@ -56,6 +57,7 @@ export default function VoicePicker({
   onGenerate,
   activeNeedsSync,
   onRetrySync,
+  problem,
 }: Props) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -67,6 +69,15 @@ export default function VoicePicker({
     };
     document.addEventListener("mousedown", onOutside);
     return () => document.removeEventListener("mousedown", onOutside);
+  }, [open]);
+
+  // It hangs from the button's right edge; where that would cut it off, as on a phone, it moves in.
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!open || !el) return;
+    const out = 12 - el.getBoundingClientRect().left;
+    if (out > 0) el.style.right = `${-out}px`;
   }, [open]);
 
   if (voices.length === 0) return null;
@@ -95,12 +106,16 @@ export default function VoicePicker({
 
       {open && (
         <div
+          ref={list}
           className="bg-(--color-paper) dark:bg-(--color-dark-paper) border border-(--color-border) dark:border-(--color-dark-border)"
           style={{
             position: "absolute",
             right: 0,
             bottom: "2.2rem",
-            width: "16rem",
+            width: "17rem",
+            maxWidth: "calc(100vw - 1.5rem)",
+            maxHeight: "60vh",
+            overflowY: "auto",
             padding: "0.375rem",
             borderRadius: "0.5rem",
             boxShadow: "0 8px 24px rgba(0,0,0,0.18)",
@@ -116,7 +131,7 @@ export default function VoicePicker({
 
           {voices.map((v) => {
             const audio = voiceAudio(ttsFiles, level, v.selector);
-            const ready = !!audio;
+            const ready = !!audio || v.selector === "browser";
             const generating = !!generatingVoices?.[v.selector];
             const isActive = v.selector === activeVoice;
             const canSelect = ready && !isActive;
@@ -179,7 +194,7 @@ export default function VoicePicker({
                   )}
                   {ready && !(isActive && activeNeedsSync) && (
                     <span className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", fontVariantNumeric: "tabular-nums" }}>
-                      {fmtDuration(audio!.durationSec)}
+                      {audio ? fmtDuration(audio.durationSec) : "free"}
                     </span>
                   )}
                   {!ready && generating && (
@@ -188,23 +203,14 @@ export default function VoicePicker({
                     </span>
                   )}
                   {!ready && !generating && !publicView && (
-                    onGenerate ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); onGenerate(v.selector); }}
-                        className="bg-(--color-accent) dark:bg-(--color-dark-accent)"
-                        style={{ fontSize: "0.65rem", fontWeight: 600, color: "white", padding: "0.15rem 0.45rem", borderRadius: "0.3rem", cursor: "pointer" }}
-                      >
-                        Generate
-                      </button>
-                    ) : (
-                      <span
-                        title="Per-voice generation is coming soon"
-                        className="text-(--color-muted) dark:text-(--color-dark-muted)"
-                        style={{ fontSize: "0.6rem", padding: "0.15rem 0.45rem", borderRadius: "0.3rem", border: "1px solid var(--color-border)", opacity: 0.6 }}
-                      >
-                        soon
-                      </span>
-                    )
+                    <button
+                      onClick={(e) => { e.stopPropagation(); onGenerate?.(v.selector); }}
+                      title={v.cost ? `Makes the audio for this article. It costs ${v.cost}.` : "Makes the audio for this article"}
+                      className="bg-(--color-accent) dark:bg-(--color-dark-accent)"
+                      style={{ fontSize: "0.65rem", fontWeight: 600, color: "white", padding: "0.15rem 0.45rem", borderRadius: "0.3rem", cursor: "pointer", whiteSpace: "nowrap" }}
+                    >
+                      Generate{v.cost ? ` · ${v.cost}` : ""}
+                    </button>
                   )}
                   {!ready && !generating && publicView && (
                     <span className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.6rem", opacity: 0.7 }}>
@@ -215,6 +221,7 @@ export default function VoicePicker({
               </div>
             );
           })}
+          {problem && <div role="alert" className="text-red-500" style={{ fontSize: "0.65rem", padding: "0.25rem 0.4rem" }}>{problem}</div>}
         </div>
       )}
     </div>

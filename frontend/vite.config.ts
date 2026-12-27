@@ -15,7 +15,7 @@ export default defineConfig({
       manifest: {
         name: "bitsin",
         short_name: "bitsin",
-        description: "A private reading room — read and listen, online or off.",
+        description: "Your personal reading room: add a link, a PDF or some text, read it in full or shortened, listen, and ask about it.",
         start_url: "/",
         scope: "/",
         display: "standalone",
@@ -36,8 +36,8 @@ export default defineConfig({
         globPatterns: ["**/*.{js,css,html,svg,woff2}"],
         // Deep links like /article/:id must resolve from the precached shell.
         navigateFallback: "/index.html",
-        // Firebase's auth handler lives under /__/ — never serve the shell there.
-        navigateFallbackDenylist: [/^\/__\//],
+        // Firebase's auth handler lives under /__/ and the sign-in at OpenRouter under /or/: never serve the shell there.
+        navigateFallbackDenylist: [/^\/__\//, /^\/or(\/|$)/],
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {

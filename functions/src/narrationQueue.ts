@@ -1,8 +1,7 @@
 /**
  * Durable narration queue.
  *
- * Generating full TTS for one article takes 5-11 minutes, most of it waiting on
- * Google STT for word timings. Driving that from the browser — a loop that
+ * Generating full TTS for one article takes minutes. Driving that from the browser — a loop that
  * awaits each article before requesting the next — binds hours of *server* work
  * to the lifetime of a tab: reload the page or let the phone sleep and the
  * remaining articles are simply never requested.
@@ -21,18 +20,12 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { getFunctions } from "firebase-admin/functions";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { requireAllowedUser } from "./auth";
-import { generateFullTtsForArticle } from "./batchTts";
-
-const geminiApiKeySecret = defineSecret("GEMINI_API_KEY");
-const deepinfraApiKeySecret = defineSecret("DEEPINFRA_API_KEY");
-const modalSynthUrlSecret = defineSecret("MODAL_SYNTH_URL");
-const modalSynthUrlChatterboxSecret = defineSecret("MODAL_SYNTH_URL_CHATTERBOX");
-const modalSharedSecret = defineSecret("MODAL_SHARED_SECRET");
-const modalAlignUrlSecret = defineSecret("MODAL_ALIGN_URL");
-const modalSynthUrlF5Secret = defineSecret("MODAL_SYNTH_URL_F5");
+import { narrate } from "./narration";
+import { getUserSettings } from "./openrouter";
+import { MODAL_SECRETS } from "./selfHosted";
+import { AI_SECRETS } from "./who";
 
 const JOBS = "ttsJobs";
 const MAX_BATCH = 200;
@@ -55,7 +48,7 @@ export const enqueueNarration = onCall(
   { timeoutSeconds: 120, memory: "256MiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
-    const { articleIds, voice } = request.data as {
+    const { articleIds, voice: asked } = request.data as {
       articleIds?: string[];
       voice?: string;
     };
@@ -65,6 +58,12 @@ export const enqueueNarration = onCall(
     }
     if (articleIds.length > MAX_BATCH) {
       throw new HttpsError("invalid-argument", `At most ${MAX_BATCH} articles per batch.`);
+    }
+
+    // The voice is settled here, so changing the setting later doesn't change what was ordered.
+    const voice = asked || (await getUserSettings(uid)).narrator;
+    if (!voice) {
+      throw new HttpsError("failed-precondition", "Pick a voice in Settings first. Until then your browser reads aloud with its own.");
     }
 
     const db = admin.firestore();
@@ -78,7 +77,7 @@ export const enqueueNarration = onCall(
         // Titles are denormalised onto the job so the progress UI can name what
         // it's working on without the client holding the article list.
         const snap = await db.collection("articles").doc(articleId).get();
-        if (!snap.exists) {
+        if (!snap.exists || snap.data()?.userId !== uid) {
           errors.push(`${articleId}: not found`);
           continue;
         }
@@ -86,7 +85,7 @@ export const enqueueNarration = onCall(
           articleId,
           uid,
           title: snap.data()?.title || articleId,
-          voice: voice || "",
+          voice,
           status: "queued" as NarrationStatus,
           attempts: 0,
           error: null,
@@ -94,7 +93,7 @@ export const enqueueNarration = onCall(
           startedAt: null,
           finishedAt: null,
         }, { merge: true });
-        await queue.enqueue({ uid, articleId, voice: voice || "" });
+        await queue.enqueue({ uid, articleId, voice });
         enqueued.push(articleId);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -117,15 +116,12 @@ export const enqueueNarration = onCall(
  */
 export const narrateArticle = onTaskDispatched(
   {
-    secrets: [geminiApiKeySecret, deepinfraApiKeySecret, modalSynthUrlSecret,
-      modalSynthUrlChatterboxSecret, modalSharedSecret, modalAlignUrlSecret,
-      modalSynthUrlF5Secret],
+    secrets: [...AI_SECRETS, ...MODAL_SECRETS],
     timeoutSeconds: 1800,
     memory: "2GiB",
     retryConfig: { maxAttempts: MAX_ATTEMPTS, minBackoffSeconds: 30 },
-    // TTS and STT are per-project quotas shared with the rest of the app, and
-    // each dispatch pins a 2GiB instance for minutes. Widen this only alongside
-    // the provider limits it is protecting.
+    // Each dispatch pins a 2GiB instance for minutes, and the voices behind it
+    // have limits of their own.
     rateLimits: { maxConcurrentDispatches: 3 },
   },
   async (request) => {
@@ -138,7 +134,8 @@ export const narrateArticle = onTaskDispatched(
     }
 
     const ref = jobRef(articleId);
-    const attempts = ((await ref.get()).data()?.attempts || 0) + 1;
+    const job = (await ref.get()).data();
+    const attempts = (job?.attempts || 0) + 1;
     await ref.set({
       status: "running" as NarrationStatus,
       attempts,
@@ -146,14 +143,17 @@ export const narrateArticle = onTaskDispatched(
     }, { merge: true });
 
     try {
-      const result = await generateFullTtsForArticle(uid, articleId, voice || undefined);
+      const result = await narrate({
+        uid, articleId, level: "full", voice, ears: true,
+        name: `${job?.enqueuedAt?.toMillis?.() ?? ""}`, round: attempts,
+      });
       await ref.set({
-        status: (result.skipped ? "skipped" : "done") as NarrationStatus,
-        durationSec: result.durationSec ?? null,
+        status: (result.made ? "done" : "skipped") as NarrationStatus,
+        durationSec: result.durationSec,
         error: null,
         finishedAt: admin.firestore.FieldValue.serverTimestamp(),
       }, { merge: true });
-      console.log(`narrateArticle: ${articleId} ${result.skipped ? "skipped" : "done"}`);
+      console.log(`narrateArticle: ${articleId} ${result.made ? "done" : "skipped"}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const giveUp = attempts >= MAX_ATTEMPTS;

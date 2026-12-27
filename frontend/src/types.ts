@@ -11,18 +11,22 @@ export const SUMMARY_LEVELS: SummaryLevel[] = [
 
 /**
  * Filename/Firestore-key-safe slug for a built-in TTS model id (which contains
- * "/", ".", "-"). Keep identical to the backend (`functions/src/tts.ts`).
+ * "/", ".", "-"). Keep identical to the backend (`functions/src/narration.ts`).
  */
 export function ttsModelSlug(modelId: string): string {
   return modelId.replace(/[^a-z0-9]+/gi, "_").replace(/^_+|_+$/g, "").toLowerCase();
 }
 
+/** Whether a selector names a voice somebody picked, rather than the browser's own or the audio saved before voices had names. */
+export const isPicked = (selector: string | undefined | null): boolean => /^(voice|model):./.test(selector || "");
+
 /**
- * The ttsFiles/ttsSync key suffix for a full-TTS voice selector:
- *  - custom voice  "voice:{id}"  → `--{id}`
- *  - built-in model "model:{id}" → `--m-{slug}` (an explicitly chosen model)
- *  - the default voice (bare model id or empty) → "" (legacy/shared slot)
- * Keep this in lockstep with the backend key scheme (`functions/src/tts.ts`).
+ * The ttsFiles/ttsSync key suffix for a voice selector:
+ *  - own voice "voice:{id}"  → `--{id}`
+ *  - "model:{id}"            → `--m-{slug}`
+ *  - anything else: "browser" (the browser's own voice, which makes no file), "saved" and older names → "", where audio lies
+ *    that was made before each voice had files of its own.
+ * Keep this in lockstep with the backend key scheme (`functions/src/narration.ts`).
  */
 export function voiceSuffix(selector: string | undefined | null): string {
   if (!selector) return "";
@@ -84,8 +88,8 @@ export interface Article {
   ingestError?: string;
   /** "html": eyes came straight from onebrowser's reader HTML, not PDF extraction. */
   eyesSource?: "html";
-  // Per-article active full-TTS voice selector ("voice:{id}" or a model id).
-  // Unset falls back to the user's settings.models.ttsFull default.
+  // The voice picked for this article: "voice:{id}", "model:{id}", "saved" or
+  // "browser". Unset falls back to the one picked in Settings.
   activeFullVoice?: string;
 }
 

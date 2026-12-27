@@ -3,12 +3,10 @@ import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { randomUUID } from "crypto";
 import { requireAllowedUser } from "./auth";
-import { getUserSettings, clearSettingsCache, DEFAULT_MODELS, type VoiceSkin } from "./openrouter";
-import { registerVoiceSkin, deleteRemoteVoice, signedReadUrl } from "./voiceCloning";
+import { signedReadUrl } from "./files";
+import { getUserSettings, type VoiceSkin } from "./openrouter";
 
-const MAX_SOURCES = 8;
-// Fine-tuning wants far more audio (ideally hours across many clips) than the
-// managed single-shot clone path, so allow a much larger upload set.
+// Fine-tuning wants hours of audio across many clips.
 const MAX_FINETUNE_SOURCES = 120;
 
 // Tier 3 training plane (Modal). createFinetuneVoice kicks off the GPU job and
@@ -30,87 +28,48 @@ function callbackUrl(): string {
 }
 
 /**
- * Creates a user voice skin from already-uploaded reference audio.
- * The client uploads files to `users/{uid}/voices/{voiceId}/source-*` first,
- * then calls this with the resulting paths. The adaptive router picks the
- * provider/tier and we persist a durable record under `settings/{uid}.voiceSkins`.
+ * Adds a voice made at Fish Audio, by its id there. bitsin holds no key to make one itself; bloomwinnow reads with it.
  */
-export const createVoiceSkin = onCall(
-  { timeoutSeconds: 540, memory: "1GiB" },
+export const addVoice = onCall(
+  { timeoutSeconds: 30 },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
-    const { voiceId: rawVoiceId, displayName, sourcePaths, consent } = request.data as {
-      voiceId?: string;
+    const { displayName, remoteVoiceId, consent } = request.data as {
       displayName?: string;
-      sourcePaths?: string[];
+      remoteVoiceId?: string;
       consent?: { speakerConsent?: boolean; ownsRights?: boolean };
     };
-
     const name = (displayName || "").trim();
+    // The voice's page address will do as well: its last part is the id.
+    const remote = (remoteVoiceId || "").trim().replace(/[/?#]*$/, "").split(/[/?#]/).filter((p) => /^[a-f0-9]{32}$/i.test(p)).at(-1);
     if (!name) throw new HttpsError("invalid-argument", "A voice name is required.");
-    if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) {
-      throw new HttpsError("invalid-argument", "At least one audio file is required.");
-    }
-    if (sourcePaths.length > MAX_SOURCES) {
-      throw new HttpsError("invalid-argument", `At most ${MAX_SOURCES} files are allowed.`);
-    }
-
-    // Client uploads sources to users/{uid}/voices/{voiceId}/ first and passes
-    // that id, so reference audio and cloned artifacts colocate (clean delete).
-    const voiceId = (rawVoiceId || `vs_${randomUUID().replace(/-/g, "").slice(0, 16)}`);
-    if (!/^vs_[a-z0-9]+$/i.test(voiceId)) {
-      throw new HttpsError("invalid-argument", "Invalid voice id.");
-    }
-    const prefix = `users/${uid}/voices/${voiceId}/`;
-    if (!sourcePaths.every((p) => typeof p === "string" && p.startsWith(prefix))) {
-      throw new HttpsError("invalid-argument", "Invalid source path.");
-    }
+    if (!remote) throw new HttpsError("invalid-argument", "That is not the id of a voice at Fish Audio. It has 32 letters and digits.");
     if (!consent?.speakerConsent || !consent?.ownsRights) {
       throw new HttpsError(
         "failed-precondition",
         "You must confirm you have the speaker's consent and rights to this recording.",
       );
     }
-    const base: VoiceSkin = {
+    const voiceId = `vs_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const voiceSkin: VoiceSkin = {
       id: voiceId,
       displayName: name,
-      provider: "fal_qwen3",
-      tier: 1,
-      mode: "embedding",
-      sourcePaths,
-      status: "pending",
-      consent: {
-        speakerConsent: true,
-        ownsRights: true,
-        at: new Date().toISOString(),
-      },
+      provider: "fish_audio",
+      tier: 2,
+      mode: "voice_id",
+      remoteVoiceId: remote,
+      sourcePaths: [],
+      status: "ready",
+      consent: { speakerConsent: true, ownsRights: true, at: new Date().toISOString() },
       createdAt: Date.now(),
     };
-    await settingsDoc(uid).set({ voiceSkins: { [voiceId]: base } }, { merge: true });
-    clearSettingsCache(uid);
-
-    try {
-      const settings = await getUserSettings(uid);
-      const resolved = await registerVoiceSkin({ uid, voiceId, displayName: name, sourcePaths, settings });
-      const ready: VoiceSkin = { ...base, ...resolved, status: "ready" };
-      await settingsDoc(uid).update({ [`voiceSkins.${voiceId}`]: ready });
-      clearSettingsCache(uid);
-      return { voiceId, voiceSkin: ready };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Voice creation failed";
-      await settingsDoc(uid).update({
-        [`voiceSkins.${voiceId}.status`]: "failed",
-        [`voiceSkins.${voiceId}.error`]: message,
-      });
-      clearSettingsCache(uid);
-      throw new HttpsError("internal", message);
-    }
+    await settingsDoc(uid).set({ voiceSkins: { [voiceId]: voiceSkin } }, { merge: true });
+    return { voiceId, voiceSkin };
   },
 );
 
 /**
- * Tier 3 self-serve fine-tuning. Unlike createVoiceSkin (a synchronous managed
- * clone), this kicks off a multi-GPU-hour job on Modal and returns immediately
+ * Tier 3 self-serve fine-tuning. This kicks off a multi-GPU-hour job on Modal and returns immediately
  * with the skin(s) in `status:"training"`. The Modal orchestrator preps the
  * audio, fine-tunes the chosen open model(s), writes the checkpoint to our
  * Modal volume, and POSTs voiceTrainingCallback to flip the skin to "ready".
@@ -234,7 +193,6 @@ export const createFinetuneVoice = onCall(
       }
       created[voiceId] = skin;
     }
-    clearSettingsCache(uid);
     return { voiceSkins: created };
   },
 );
@@ -256,12 +214,8 @@ export const deleteVoiceSkin = onCall(
     const { voiceId } = request.data as { voiceId?: string };
     if (!voiceId) throw new HttpsError("invalid-argument", "voiceId is required.");
 
+    // What a voice service holds stays there: bitsin has no key to delete it with.
     const settings = await getUserSettings(uid);
-    const skin = settings.voiceSkins?.[voiceId];
-
-    if (skin) {
-      await deleteRemoteVoice(settings, skin);
-    }
     await admin.storage().bucket()
       .deleteFiles({ prefix: `users/${uid}/voices/${voiceId}/` })
       .catch((err) => console.warn("deleteVoiceSkin: storage cleanup failed:", err));
@@ -269,12 +223,8 @@ export const deleteVoiceSkin = onCall(
     const updates: Record<string, unknown> = {
       [`voiceSkins.${voiceId}`]: admin.firestore.FieldValue.delete(),
     };
-    // If this voice was the active TTS Full selection, reset to the default.
-    if (settings.models.ttsFull === `voice:${voiceId}`) {
-      updates["models.ttsFull"] = DEFAULT_MODELS.ttsFull;
-    }
+    if (settings.narrator === `voice:${voiceId}`) updates.narrator = "";
     await settingsDoc(uid).update(updates);
-    clearSettingsCache(uid);
 
     return { ok: true };
   },

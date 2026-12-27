@@ -1,9 +1,7 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import { requireAllowedUser } from "./auth";
 import { chatCompletion } from "./openrouter";
-
-const geminiApiKey = defineSecret("GEMINI_API_KEY");
+import { AI_SECRETS, whoAsks } from "./who";
 
 const SYSTEM_INSTRUCTION = `You are bitsin, a helpful AI reading companion. The user is reading an article and wants to discuss it with you. You have the full text of what the user is currently viewing loaded into context.
 
@@ -22,7 +20,7 @@ interface ChatMessage {
 }
 
 export const chatWithArticle = onCall(
-  { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
 
@@ -55,7 +53,7 @@ export const chatWithArticle = onCall(
       })),
     ];
 
-    const response = await chatCompletion(uid, orMessages, "text", {
+    const response = await chatCompletion(whoAsks(uid, request.data), orMessages, {
       temperature: 0.7,
       max_tokens: 2048,
     });

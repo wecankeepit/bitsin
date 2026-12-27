@@ -1,16 +1,16 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import pdfParse from "pdf-parse";
 import { requireAllowedUser } from "./auth";
 import { chatCompletion } from "./openrouter";
-
-const geminiApiKey = defineSecret("GEMINI_API_KEY");
+import { AI_SECRETS, whoAsks } from "./who";
 
 export const ingestPdf = onCall(
-  { secrets: [geminiApiKey], timeoutSeconds: 300, memory: "1GiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "1GiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
+
+    const who = whoAsks(uid, request.data);
 
     const { filename, pdfBase64 } = request.data as {
       filename: string;
@@ -30,25 +30,23 @@ export const ingestPdf = onCall(
     }
 
     const titleText = await chatCompletion(
-      uid,
+      who,
       [{
         role: "user",
         content: `Given the following article text, suggest a concise, descriptive title. Return ONLY the title text, nothing else.\n\n${fullText.slice(0, 3000)}`,
       }],
-      "text",
-      { temperature: 0.3, max_tokens: 100 },
+      { temperature: 0.3, max_tokens: 100, level: 1 },
     );
 
     const title = titleText.replace(/^["']|["']$/g, "").trim() || filename.replace(/\.pdf$/i, "");
 
     const tagText = await chatCompletion(
-      uid,
+      who,
       [{
         role: "user",
         content: `Given the following article text, suggest 3-5 short category tags (single words or two-word phrases). Return them as a comma-separated list, nothing else.\n\n${fullText.slice(0, 3000)}`,
       }],
-      "text",
-      { temperature: 0.3, max_tokens: 100 },
+      { temperature: 0.3, max_tokens: 100, level: 1 },
     );
 
     const tags = tagText

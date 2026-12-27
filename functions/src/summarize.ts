@@ -1,10 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
-import { requireAllowedUser } from "./auth";
+import { requireAllowedUser, requireOwnArticle } from "./auth";
 import { chatCompletion } from "./openrouter";
-
-const geminiApiKey = defineSecret("GEMINI_API_KEY");
+import { AI_SECRETS, whoAsks } from "./who";
 
 const LEVEL_PROMPTS: Record<string, string> = {
   half: "Summarize the following text to approximately half its original length. Preserve the key arguments, evidence, and narrative structure. Maintain the original tone and style.",
@@ -15,7 +13,7 @@ const LEVEL_PROMPTS: Record<string, string> = {
 };
 
 export const summarize = onCall(
-  { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
 
@@ -36,15 +34,15 @@ export const summarize = onCall(
     }
 
     const article = snap.data()!;
+    requireOwnArticle(uid, article);
     const existing = article.summaries?.[level];
     if (existing) {
       return { text: existing };
     }
 
     const text = await chatCompletion(
-      uid,
+      whoAsks(uid, request.data),
       [{ role: "user", content: `${LEVEL_PROMPTS[level]}\n\n---\n\n${article.fullText}` }],
-      "text",
       { temperature: 0.3, max_tokens: 8192 },
     );
 
@@ -59,7 +57,7 @@ const EXTRAPOLATE_PROMPTS = {
 };
 
 export const extrapolate = onCall(
-  { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "512MiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
 
@@ -80,11 +78,11 @@ export const extrapolate = onCall(
     }
 
     const article = snap.data()!;
+    requireOwnArticle(uid, article);
 
     const text = await chatCompletion(
-      uid,
+      whoAsks(uid, request.data),
       [{ role: "user", content: `${EXTRAPOLATE_PROMPTS[direction]}\n\n---\n\n${article.fullText}` }],
-      "text",
       { temperature: 0.7, max_tokens: 4096 },
     );
 

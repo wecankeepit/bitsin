@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Routes, Route, Navigate, useLocation, useMatch, Link } from "react-router-dom";
-import { onAuthStateChanged, signInWithCustomToken, signOut, getRedirectResult, type User } from "firebase/auth";
+import { onAuthStateChanged, signInWithCustomToken, getRedirectResult, type User } from "firebase/auth";
 import { doc, getDoc } from "firebase/firestore";
 import { useRegisterSW } from "virtual:pwa-register/react";
 import { auth, db } from "./firebase";
@@ -12,6 +12,11 @@ import ArticlePage from "./components/ArticlePage";
 import DrudgePage from "./components/DrudgePage";
 import SettingsPage from "./components/SettingsPage";
 import ShareControl from "./components/ShareControl";
+import { showBox } from "./box";
+import Library from "./visitor/Library";
+import Reader from "./visitor/Reader";
+import Account from "./visitor/Account";
+import { asArticles, signOutHere } from "./visitor/api";
 
 const FRONTPAGES = [
   { path: "/", label: "list" },
@@ -94,6 +99,14 @@ export default function App() {
     });
   }, []);
 
+  const articleMatch = useMatch("/article/:id");
+  const isOwner = !!user && authorized === true;
+  const focusPref = useFocusMode();
+  const focus = focusPref && !!articleMatch;
+
+  // Focus mode hides the prompt box too.
+  useEffect(() => { showBox(!focus); }, [focus]);
+
   // Service-worker update: prompt, never auto-apply. Applying calls
   // skipWaiting + reload, which would kill playback mid-sentence.
   const {
@@ -122,10 +135,6 @@ export default function App() {
     });
   };
 
-  const articleMatch = useMatch("/article/:id");
-  const isOwner = !!user && authorized === true;
-  const focusPref = useFocusMode();
-  const focus = focusPref && !!articleMatch;
 
   const focusBtn = articleMatch ? (
     <button
@@ -216,7 +225,7 @@ export default function App() {
 
   if (loading || (user && authorized === null)) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
+      <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
         <div className="animate-pulse text-(--color-muted) dark:text-(--color-dark-muted) text-lg font-sans">
           bitsin
         </div>
@@ -224,13 +233,13 @@ export default function App() {
     );
   }
 
-  // Public shared-article view: a non-owner opening a direct /article/:id link.
+  // Public shared-article view: somebody who isn't signed in opens a direct /article/:id link.
   // The Firestore read only succeeds if the owner turned sharing on; otherwise
   // ArticlePage renders its own "not shared" message.
-  if (articleMatch && !isOwner) {
+  if (articleMatch && !user) {
     return (
-      <div className="min-h-screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
-        <header className="sticky top-0 z-40 backdrop-blur-md bg-(--color-paper)/80 dark:bg-(--color-dark-paper)/80 border-b border-(--color-border) dark:border-(--color-dark-border)" style={focus ? { display: "none" } : undefined}>
+      <div className="screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
+        <header data-public className="sticky top-0 z-40 backdrop-blur-md bg-(--color-paper)/80 dark:bg-(--color-dark-paper)/80 border-b border-(--color-border) dark:border-(--color-dark-border)" style={focus ? { display: "none" } : undefined}>
           <div style={{ maxWidth: "56rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", height: "2.75rem", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span className="font-sans font-bold" style={{ fontSize: "1rem", letterSpacing: "-0.025em" }}>bitsin</span>
             <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
@@ -253,18 +262,17 @@ export default function App() {
     return <LoginPage />;
   }
 
-  if (!authorized) {
+  // Anyone can make up an email address, so a library needs a confirmed one, as every Google account has.
+  if (!isOwner && !user.emailVerified) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
-        <div className="text-center max-w-sm px-6">
-          <h1 className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">
-            bitsin
-          </h1>
+      <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
+        <div className="text-center max-w-sm px-6" data-public>
+          <h1 className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">bitsin</h1>
           <p className="text-(--color-muted) dark:text-(--color-dark-muted) mb-6 text-sm">
-            This is a private reading room. Your account is not authorized.
+            This account's email address isn't confirmed. Sign out and use "Sign in with Google" instead.
           </p>
           <button
-            onClick={() => signOut(auth)}
+            onClick={() => void signOutHere()}
             className="py-2 px-5 text-sm rounded-lg border border-(--color-border) dark:border-(--color-dark-border) text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-colors cursor-pointer"
           >
             Sign out
@@ -275,14 +283,14 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
-      <header className="sticky top-0 z-40 backdrop-blur-md bg-(--color-paper)/80 dark:bg-(--color-dark-paper)/80 border-b border-(--color-border) dark:border-(--color-dark-border)" style={focus ? { display: "none" } : undefined}>
+    <div className="screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
+      <header data-public className="sticky top-0 z-40 backdrop-blur-md bg-(--color-paper)/80 dark:bg-(--color-dark-paper)/80 border-b border-(--color-border) dark:border-(--color-dark-border)" style={focus ? { display: "none" } : undefined}>
         <div style={{ maxWidth: "56rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", height: "2.75rem", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <Nav />
           <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
             {updateBadge}
             {offlineBadge}
-            <ShareControl />
+            {isOwner && <ShareControl />}
             {focusBtn}
             {textSizeBtn}
             {darkBtn}
@@ -290,7 +298,8 @@ export default function App() {
               to="/settings"
               className="text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-colors"
               style={{ fontSize: "0.85rem", display: "flex", alignItems: "center" }}
-              title="Settings"
+              title={isOwner ? "Settings" : "Your account"}
+              aria-label={isOwner ? "Settings" : "Your account"}
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="12" cy="12" r="3" />
@@ -301,6 +310,15 @@ export default function App() {
         </div>
       </header>
 
+      {!isOwner ? (
+        <Routes>
+          <Route path="/" element={<Library />} />
+          <Route path="/drudge" element={<div data-private><DrudgePage load={asArticles} /></div>} />
+          <Route path="/article/:id" element={<Reader />} />
+          <Route path="/settings" element={<Account user={user} />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      ) : (
       <Routes>
         <Route path="/" element={<ArticleList />} />
         <Route path="/drudge" element={<DrudgePage />} />
@@ -308,6 +326,7 @@ export default function App() {
         <Route path="/settings" element={<SettingsPage user={user} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      )}
     </div>
   );
 }

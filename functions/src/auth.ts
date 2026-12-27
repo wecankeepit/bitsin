@@ -24,3 +24,17 @@ export async function requireAllowedUser(
   }
   return auth.uid;
 }
+
+/**
+ * Every article belongs to one person. Being on the allowlist opens bitsin, not
+ * anybody else's library, so each callable that names an article checks this too
+ * (firestore.rules says the same for direct reads and writes).
+ */
+export function requireOwnArticle(
+  uid: string,
+  article: { userId?: unknown } | undefined,
+): void {
+  if (!article || article.userId !== uid) {
+    throw new HttpsError("not-found", "Article not found.");
+  }
+}

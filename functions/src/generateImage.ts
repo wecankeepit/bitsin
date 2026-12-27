@@ -1,17 +1,10 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { inflateSync } from "zlib";
-import { requireAllowedUser } from "./auth";
+import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { fileUrl } from "./files";
 import { imageGeneration } from "./openrouter";
-
-const geminiApiKey = defineSecret("GEMINI_API_KEY");
-
-function firebaseStorageUrl(path: string): string {
-  const bucket = admin.storage().bucket().name;
-  const encoded = path.split("/").map(encodeURIComponent).join("%2F");
-  return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encoded}?alt=media`;
-}
+import { AI_SECRETS, whoAsks } from "./who";
 
 function detectDarkBackground(buf: Buffer): boolean {
   try {
@@ -94,7 +87,7 @@ Based on this article, draw a simple object or scene that relates to its topic:
 `;
 
 export const generateArticleImage = onCall(
-  { secrets: [geminiApiKey], timeoutSeconds: 120, memory: "1GiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "1GiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
 
@@ -111,6 +104,7 @@ export const generateArticleImage = onCall(
     }
 
     const article = snap.data()!;
+    requireOwnArticle(uid, article);
 
     if (article.imageUrl) {
       return { imageUrl: article.imageUrl, imageDark: article.imageDark ?? true };
@@ -126,22 +120,21 @@ export const generateArticleImage = onCall(
 
     console.log("generateArticleImage: generating for", article.title);
 
-    const { imageData, mimeType } = await imageGeneration(uid, prompt, "imageGen");
+    const { data: buffer, mime } = await imageGeneration(whoAsks(uid, request.data), prompt);
 
     const bucket = admin.storage().bucket();
-    const ext = mimeType.includes("jpeg") || mimeType.includes("jpg") ? "jpg" : "png";
+    const ext = mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : "png";
     const ts = Date.now();
     const imagePath = `articles/${articleId}/hero-${ts}.${ext}`;
     const file = bucket.file(imagePath);
 
-    const buffer = Buffer.from(imageData, "base64");
     await file.save(buffer, {
-      contentType: mimeType,
+      contentType: mime,
       metadata: { cacheControl: "public, max-age=31536000" },
     });
 
     const imageDark = detectDarkBackground(buffer);
-    const imageUrl = firebaseStorageUrl(imagePath);
+    const imageUrl = fileUrl(imagePath);
     await articleRef.update({ imageUrl, imageDark });
 
     console.log("generateArticleImage: done, url:", imageUrl, "dark:", imageDark);

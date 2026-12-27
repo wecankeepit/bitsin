@@ -11,21 +11,27 @@ workflow, and no guarantee of updates. If you want to run your own instance,
 follow the setup guide below.
 
 **Stack:** React, Vite, TypeScript, Tailwind CSS v4, Firebase (Auth, Firestore,
-Cloud Functions, Hosting, Storage), OpenRouter, Google Gemini, Google Cloud TTS,
-and optional self-hosted voices on Modal.
+Cloud Functions, Hosting, Storage). AI answers through
+[Bloomwinnow](https://github.com/wecankeepit/bloomwinnow), with free models or
+subscriptions you already have, or through your own OpenRouter account.
 
 ---
 
 ## Features
 
+- **A library for everyone** — whoever signs in with Google keeps up to 200 articles, seen by nobody else, and can delete it all at once.
+- **Who answers** — free AI, OpenRouter, or a reader's own subscriptions through [onebrowser](https://github.com/wecankeepit/onebrowser). No reader pastes a key.
 - **Length control** — summarize to ½, ¼, ⅛, abstract, or TL;DR, or extrapolate before and after.
-- **Listening** — play, pause, skip, change speed and resume, with each word highlighted as it is spoken.
+- **Reading aloud** — the browser's own voice, free and offline, with the sentence it reads highlighted.
+- **Prompt box** — ask about bitsin, or change how it looks for you, from the foot of any page.
+
+For the accounts you list as owners, also:
+
+- **Picked voices** — Gemini, Kokoro, ElevenLabs, Qwen and Fish Audio through Bloomwinnow, with the price shown first, or voices you host yourself.
 - **Narration queue** — long articles are narrated on the server, and each recording is checked before it is kept.
-- **Choice of voices** — Gemini, Google Cloud, Fish Audio, DeepInfra and fal, or voices you host yourself.
 - **Text made for the ear** — citations, page furniture and figures are handled before anything is read aloud.
 - **Offline reading** — installs as an app and keeps chosen articles and their audio on the device.
 - **AI chat** — ask questions with the whole article in context.
-- **Your own keys and models** — connect OpenRouter and pick the models in Settings.
 - **PDFs and web articles** — upload, sync a Google Drive folder, or send in a reader page through a private endpoint.
 - **Sharing** — a read-only public link for a single article.
 - **Focus mode**, article illustrations, and a front page in the style of the Drudge Report.
@@ -35,29 +41,31 @@ and optional self-hosted voices on Modal.
 ```
 frontend/                  # React app (installable, works offline)
 └── src/
-    ├── components/        # article list and page, audio player, settings, voice picker
-    ├── hooks/             # focus mode, online state, tap actions
+    ├── visitor/           # the pages of everybody who signs in
+    ├── components/        # the owners' pages: article list and page, players, settings, voice picker
+    ├── wikiware/          # the prompt box, shared with sibling sites
     └── services/          # API calls, device storage, eye-to-ear text mapping
-functions/src/             # Cloud Functions (TypeScript)
+functions-visitor/         # the visitors' library and questions, and the prompt box's server; no provider key
+functions/src/             # the owners' Cloud Functions (TypeScript)
+├── who.ts                 # who answers: Bloomwinnow, or the OpenRouter account signed in to
+├── bloomwinnow.ts, openrouter.ts
 ├── summarize.ts, chat.ts  # length control and chat
-├── openrouter.ts          # model calls and per-user settings
-├── tts.ts, fastTts.ts, streamTts.ts, batchTts.ts, narrationQueue.ts
-├── ttsSync.ts             # word timings
-├── voiceSkins.ts, voiceCloning.ts, voiceTrainingCallback.ts
+├── narration.ts, narrationQueue.ts, ttsSync.ts   # picked voices and word timings
+├── voiceSkins.ts, voiceTrainingCallback.ts
 └── cleanr/                # text for the ear; calls hilink's /api/cleanr/assemble
-functions-python/          # Cloud Functions (Python): PDF extraction, Drive sync, direct ingest
+functions-python/          # the owners' Cloud Functions (Python): PDF extraction, Drive sync, direct ingest
 tier3/                     # optional: word alignment and self-hosted voices, on Modal
 scripts/drive-archive.gs   # optional: files a copy of each ingested PDF in Google Drive
 ```
 
 The text for the ear comes from [hilink](https://github.com/wecankeepit/hilink)'s
-`/api/cleanr/assemble` endpoint, called with your own OpenRouter key. To use a
+`/api/cleanr/assemble` endpoint, asked with the owner's Bloomwinnow or OpenRouter. To use a
 different server, set `CLEANR_BASE_URL` for the functions.
 
 ## Setup
 
-You need Node.js 22, Python 3.11 or later, the Firebase CLI, a Firebase project on
-the Blaze plan, and a Gemini API key.
+You need Node.js 22, Python 3.11 or later, the Firebase CLI and a Firebase project on
+the Blaze plan. For the visitors' part alone, one secret is enough.
 
 1. In the Firebase console, enable Authentication (Google sign-in), Firestore,
    Storage, Functions and Hosting, and register a web app.
@@ -68,12 +76,12 @@ the Blaze plan, and a Gemini API key.
 
 | Secret | What it is for |
 |---|---|
-| `GEMINI_API_KEY` | default models |
-| `OWNER_UID` | the Firebase user who owns synced and ingested articles |
+| `OPENROUTER_SEAL` | random words that seal sign-ins: `openssl rand -hex 32` |
+| `OWNER_UID` | the Firebase user whose Bloomwinnow answers, and who owns synced and ingested articles |
+| `BLOOMWINNOW_KEY` | an API key of your own Bloomwinnow |
 | `DRIVE_FOLDER_ID` | the Google Drive folder to sync |
 | `BITSIN_INGEST_SECRET` | password for the direct ingest endpoint |
 | `BITSIN_ARCHIVE_SECRET`, `DRIVE_ARCHIVE_URL` | the Drive archive script |
-| `DEEPINFRA_API_KEY` | DeepInfra voices |
 | `MODAL_ALIGN_URL`, `MODAL_SHARED_SECRET` | word timings |
 | `MODAL_SYNTH_URL`, `MODAL_SYNTH_URL_CHATTERBOX`, `MODAL_SYNTH_URL_F5`, `MODAL_TRAIN_URL`, `VOICE_CALLBACK_SECRET` | self-hosted voices |
 
@@ -84,14 +92,21 @@ the Blaze plan, and a Gemini API key.
 ```bash
 (cd frontend && npm install && npm run build)
 (cd functions && npm install && npm run build)
+(cd functions-visitor && npm install)
 (cd functions-python && python3 -m venv venv && venv/bin/pip install -r requirements.txt)
-firebase deploy
+firebase deploy                             # everything
+# or only what visitors need:
+firebase deploy --only hosting,firestore,storage,functions:visitor
 ```
 
-6. In Firestore, create an empty document at `allowedUsers/<your user id>`.
+6. For the owners' pages, create an empty document in Firestore at `allowedUsers/<your user id>`.
 
-Everyone on that list shares one library: any of them can read and change every
-article. Keep it to yourself, or tighten `firestore.rules` and `storage.rules` first.
+Owners share one library: any of them can read and change every article in it. Visitors
+each have their own. To close the visitors' part without a deploy, write `{ closed: true }`
+to the Firestore document `config/visitors`.
+
+Free AI comes from the Bloomwinnow named under `gateway` in `functions-visitor/wikiware.settings.js`,
+which answers only sites its owner has approved. Put your own there, or let readers sign in to OpenRouter.
 
 Only copy a voice if the person it belongs to has agreed.
 

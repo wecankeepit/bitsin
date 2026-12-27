@@ -3,6 +3,8 @@
 // longer vendors the cleanr engine. Contract: hilink/cleanr-assemble-spec.md §5
 // and bitsin/docs/cleanr-assemble-consumer-answers.md.
 
+import type { Who } from "../who";
+
 const ASSEMBLE_URL = process.env.CLEANR_BASE_URL
   ? `${process.env.CLEANR_BASE_URL.replace(/\/$/, "")}/api/cleanr/assemble`
   : "https://hilink-web.web.app/api/cleanr/assemble";
@@ -36,7 +38,7 @@ export interface AssembleResponse {
 }
 
 export interface AssembleArgs {
-  apiKey: string; // caller's OpenRouter key (passthrough — caller pays)
+  who: Who; // whose AI hilink asks: an OpenRouter account, or bloomwinnow under bitsin's key
   pdfUrl?: string;
   pdfBase64?: string;
   model?: string;
@@ -49,10 +51,11 @@ export interface AssembleArgs {
  * with HTTP 200 — both are handled here.
  */
 export async function callAssemble(args: AssembleArgs): Promise<AssembleResponse> {
-  if (!args.apiKey) throw new Error("assemble: OpenRouter apiKey is required");
   if (!args.pdfUrl && !args.pdfBase64) throw new Error("assemble: pdfUrl or pdfBase64 is required");
 
-  const body: Record<string, unknown> = { apiKey: args.apiKey };
+  const body: Record<string, unknown> = args.who.on === "openrouter"
+    ? { apiKey: args.who.key }
+    : { bloomwinnowKey: args.who.key };
   if (args.pdfUrl) body.pdfUrl = args.pdfUrl;
   else if (args.pdfBase64) body.pdfBase64 = args.pdfBase64;
   if (args.model) body.model = args.model;

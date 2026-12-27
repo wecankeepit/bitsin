@@ -6,8 +6,7 @@ import {
   extrapolate,
   chatWithArticle,
   generateTts,
-  generateFastTts,
-
+  listVoices,
   saveTtsPosition,
   resolveTtsPosition,
   generateArticleImage,
@@ -22,13 +21,17 @@ import {
   setArticleActiveVoice,
   type WordTimestamp,
   type VoiceSkin,
+  type OfferedVoice,
 } from "../services/api";
 import type { Article, SummaryLevel, ChatMessage } from "../types";
-import { voiceSuffix, ttsModelSlug } from "../types";
-import { TTS_FULL_MODELS, hasRequiredKey } from "../services/ttsModels";
+import { pictureInTurn } from "../services/pictures";
+import { isPicked, voiceSuffix } from "../types";
 import LengthControl from "./LengthControl";
 import VoicePicker, { type VoiceOption } from "./VoicePicker";
 import AudioPlayer from "./AudioPlayer";
+import SpeechPlayer from "./SpeechPlayer";
+import { canSpeak } from "../visitor/useSpeech";
+import { spokenHtml, spokenText, timesOf } from "../services/spoken";
 import SyncedText from "./SyncedText";
 import SyncedHtml from "./SyncedHtml";
 import { ChatHistory, ChatInput } from "./ChatBox";
@@ -37,10 +40,12 @@ import {
   cacheArticleText,
   cacheSyncData,
   getCachedArticle,
+  getCachedAudio,
   getCachedSync,
   type CachedArticle,
 } from "../services/cache";
 import { useOnline } from "../hooks/useOnline";
+import { useBottomBar } from "../hooks/useBottomBar";
 import { useFocusMode, setFocusMode, exitFocusFullscreen } from "../hooks/useFocusMode";
 import { buildEarEyeMapping, remapTimestamps, type EarEyeMap } from "../services/earEyeMapping";
 
@@ -141,10 +146,12 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [audioQuality, setAudioQuality] = useState<string | null>(null);
   const [selectedTier, setSelectedTier] = useState<"fast" | "full" | null>(null);
-  const [ttsFastModel, setTtsFastModel] = useState("");
-  const [ttsFullModel, setTtsFullModel] = useState("");
+  // The voice picked in Settings; "" for the browser's own.
+  const [narrator, setNarrator] = useState("");
   const [voiceSkins, setVoiceSkins] = useState<Record<string, VoiceSkin>>({});
-  const [ttsKeyFlags, setTtsKeyFlags] = useState<{ gemini?: boolean; deepinfra?: boolean; fal?: boolean; fish?: boolean }>({});
+  const [offered, setOffered] = useState<OfferedVoice[]>([]);
+  const [voiceProblem, setVoiceProblem] = useState("");
+  const [localAudio, setLocalAudio] = useState(false);
   const [generatingVoices, setGeneratingVoices] = useState<Record<string, boolean>>({});
   // Ephemeral voice selection. Anonymous viewers switch locally (they can't
   // persist), owners also persist via setArticleActiveVoice (below).
@@ -153,6 +160,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   const [viewMode, setViewMode] = useState<"eyes" | "ears">("eyes");
   const [earsBuilding, setEarsBuilding] = useState(false);
   const [describing, setDescribing] = useState(false);
+  const bottomBar = useBottomBar();
   const [footerCollapsed, setFooterCollapsed] = useState(() => {
     try { return localStorage.getItem(FOOTER_COLLAPSED_KEY) === "1"; } catch { return false; }
   });
@@ -197,16 +205,10 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   useEffect(() => {
     if (publicView) return;
     getSettings().then((s) => {
-      setTtsFastModel(s.models.ttsFast || "");
-      setTtsFullModel(s.models.ttsFull || "");
+      setNarrator(s.narrator);
       setVoiceSkins(s.voiceSkins || {});
-      setTtsKeyFlags({
-        gemini: s.hasGeminiKey,
-        deepinfra: s.hasDeepInfraKey,
-        fal: s.hasFalKey,
-        fish: s.hasFishKey,
-      });
     }).catch(() => {});
+    listVoices().then(setOffered).catch(() => {});
   }, [publicView]);
 
   useEffect(() => {
@@ -286,7 +288,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     // for the rest of the session. Just don't start it.
     if (!online) return;
     setGeneratingImage(true);
-    generateArticleImage(id)
+    pictureInTurn(id)
       .then(({ imageUrl, imageDark }) => {
         setArticle((prev) => (prev ? { ...prev, imageUrl, imageDark: imageDark ?? true } : prev));
       })
@@ -297,12 +299,33 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
       .finally(() => setGeneratingImage(false));
   }, [article, id, generatingImage, imageError, publicView, online, fromLocalCopy, ingestPending]);
 
-  // The voice used for full playback: a live in-session override if the user
-  // just switched, else the article's persisted choice, else the global default
-  // (empty for anonymous viewers).
-  const activeVoice = voiceOverride ?? (article?.activeFullVoice || ttsFullModel);
+  // The voice for this article: one just picked here, else the one kept with
+  // the article, else the one from Settings. With none picked it is the audio
+  // saved from before voices had names, and without that the browser's own.
+  const askedVoice = voiceOverride ?? (article?.activeFullVoice || narrator);
+  const fullKeySuffix = voiceSuffix(askedVoice);
+  const savedAudio = !!(article?.ttsFiles?.[`full-${currentLevel}`] || article?.ttsFiles?.[`gemini-${currentLevel}`]
+    || article?.ttsFiles?.[`fast-${currentLevel}`]);
+  const activeVoice = isPicked(askedVoice) || askedVoice === "browser" ? askedVoice : savedAudio || localAudio ? "saved" : "browser";
   const fullVoiceId = activeVoice.startsWith("voice:") ? activeVoice.slice("voice:".length) : null;
-  const fullKeySuffix = voiceSuffix(activeVoice);
+  // Offline, the browser's voice stands in for audio this device doesn't hold,
+  // but never in the middle of a playback that is under way.
+  const [standIn, setStandIn] = useState(false);
+  useEffect(() => { if (!audioPlaying) setStandIn(canSpeak && !online && !localAudio); }, [audioPlaying, online, localAudio]);
+  const speaksHere = activeVoice === "browser" || standIn;
+
+  useEffect(() => {
+    let gone = false;
+    setLocalAudio(false);
+    if (!id) return;
+    void (async () => {
+      const has = !!(await getCachedAudio(id, currentLevel, "full", fullKeySuffix)
+        || (fullKeySuffix ? null : await getCachedAudio(id, currentLevel, "gemini"))
+        || await getCachedAudio(id, currentLevel, "fast"));
+      if (!gone) setLocalAudio(has);
+    })().catch(() => {});
+    return () => { gone = true; };
+  }, [id, currentLevel, fullKeySuffix]);
 
   const knownAudioUrls = useMemo(() => {
     const files = article?.ttsFiles;
@@ -347,71 +370,44 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
       || files[`gemini-${currentLevel}`]?.durationSec || 0;
   }, [article?.ttsFiles, currentLevel, fullKeySuffix, audioQuality, publicView]);
 
-  // Voices offered in the picker. Owner: built-in models they have keys for +
-  // their ready custom voices. Anonymous: whatever full renditions the doc has.
+  // Voices in the picker: the browser's own, whatever audio exists, and for the
+  // owner his own voices and those Bloomwinnow offers, with what each costs here.
   const voiceOptions = useMemo<VoiceOption[]>(() => {
-    const files = article?.ttsFiles;
-    if (publicView) {
-      if (!files) return [];
-      const opts: VoiceOption[] = [];
-      if (files["full-full"] || files["gemini-full"]) {
-        opts.push({ selector: "", label: "Default voice", isDefault: true });
-      }
-      // Built-in model renditions (`full-full--m-{slug}`), labeled by model name.
-      TTS_FULL_MODELS.forEach((m) => {
-        if (files[`full-full--m-${ttsModelSlug(m.id)}`]) {
-          opts.push({ selector: `model:${m.id}`, label: m.name });
-        }
-      });
-      // Custom clone renditions (`full-full--{id}`, excluding the model namespace).
-      Object.keys(files)
-        .filter((k) => k.startsWith("full-full--") && !k.startsWith("full-full--m-"))
-        .forEach((k, i) => {
-          const id = k.slice("full-full--".length);
-          opts.push({ selector: `voice:${id}`, label: `Voice ${i + 1}` });
-        });
-      return opts;
+    const files = article?.ttsFiles || {};
+    const level = publicView ? "full" : currentLevel;
+    const opts: VoiceOption[] = [{ selector: "browser", label: "This browser’s voice", isDefault: publicView || !narrator }];
+    const add = (o: VoiceOption) => {
+      if (!opts.some((x) => x.selector !== "browser" && voiceSuffix(x.selector) === voiceSuffix(o.selector))) opts.push(o);
+    };
+    if (files[`full-${level}`] || files[`gemini-${level}`]) add({ selector: "saved", label: "Audio from before" });
+    if (!publicView) {
+      const letters = (currentLevel === "full" ? article?.earText || article?.hearText || article?.fullText : article?.summaries[currentLevel])?.length || 0;
+      const about = (v?: OfferedVoice) => (v?.usdPer1kChars ? `≈$${Math.max(0.01, v.usdPer1kChars * letters / 1000).toFixed(2)}` : undefined);
+      const priceOf = (id: string) => about(offered.find((v) => v.id === id));
+      Object.values(voiceSkins).filter((v) => v.status === "ready" && v.provider !== "deepinfra").forEach((v) => add({
+        selector: `voice:${v.id}`,
+        label: `My voice: ${v.displayName}`,
+        cost: v.provider === "fal_qwen3" ? priceOf("fal/qwen-3-tts/text-to-speech/1.7b")
+          // Fish's free tier is tried first.
+          : v.provider === "fish_audio" ? priceOf("fish/s3-pro")?.replace("≈", "free or ≈") : undefined,
+        isDefault: narrator === `voice:${v.id}`,
+      }));
+      offered.filter((v) => v.available && !v.id.startsWith("fish/")).forEach((v) => add({
+        selector: `model:${v.id}`, label: v.title, cost: about(v), isDefault: narrator === `model:${v.id}`,
+      }));
     }
-    // Owner view: the default voice (whatever settings.ttsFull is) + the user's
-    // ready custom clones + every built-in full-TTS model the user has a key for.
-    // Each built-in model gets its own namespaced slot ("model:{id}").
-    const opts: VoiceOption[] = [];
-    const seen = new Set<string>();
-    const defaultSel = ttsFullModel;
-    let defaultLabel = "Default voice";
-    if (defaultSel.startsWith("voice:")) {
-      const v = voiceSkins[defaultSel.slice("voice:".length)];
-      if (v) defaultLabel = `My voice: ${v.displayName}`;
-    } else {
-      const m = TTS_FULL_MODELS.find((x) => x.id === defaultSel);
-      if (m) defaultLabel = m.name;
-    }
-    opts.push({ selector: defaultSel, label: defaultLabel, isDefault: true });
-    seen.add(defaultSel);
-    Object.values(voiceSkins)
-      .filter((v) => v.status === "ready")
-      .forEach((v) => {
-        const sel = `voice:${v.id}`;
-        if (seen.has(sel)) return;
-        seen.add(sel);
-        opts.push({ selector: sel, label: `My voice: ${v.displayName}` });
-      });
-    TTS_FULL_MODELS
-      .filter((m) => hasRequiredKey(m, ttsKeyFlags))
-      .forEach((m) => {
-        // Skip the model already shown as the default voice (it renders into the
-        // shared "" slot, not the "model:" namespace).
-        if (m.id === defaultSel) return;
-        const sel = `model:${m.id}`;
-        if (seen.has(sel)) return;
-        seen.add(sel);
-        opts.push({ selector: sel, label: m.name });
-      });
+    // Audio made with a voice that isn't offered any more, or, for a viewer, with any.
+    Object.keys(files).filter((k) => k.startsWith(`full-${level}--`)).forEach((k) => {
+      const key = k.slice(`full-${level}--`.length);
+      if (key.startsWith("m-")) add({ selector: `model:${key.slice(2)}`, label: key.slice(2).replace(/_/g, " ") });
+      else add({ selector: `voice:${key}`, label: publicView ? "A voice of the owner’s" : voiceSkins[key]?.displayName || "An earlier voice" });
+    });
     return opts;
-  }, [publicView, article?.ttsFiles, voiceSkins, ttsFullModel, ttsKeyFlags]);
+  }, [publicView, article, currentLevel, voiceSkins, narrator, offered]);
 
   const handleSelectVoice = useCallback((selector: string) => {
     setVoiceOverride(selector);
+    setVoiceProblem("");
     setSelectedTier("full");
     if (!publicView && id) {
       setArticleActiveVoice(id, selector).catch((err) =>
@@ -424,8 +420,9 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   // backend) without changing the user's global default. Owner-only.
   const handleGenerateVoice = useCallback((selector: string) => {
     if (publicView || !id) return;
+    setVoiceProblem("");
     setGeneratingVoices((g) => ({ ...g, [selector]: true }));
-    generateTts(id, "full", { voice: selector })
+    generateTts(id, currentLevel, { voice: selector })
       .then((res) => {
         if (res.key) {
           setArticle((a) => (a
@@ -446,13 +443,16 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
         // Auto-select what we just generated so the user can play it immediately.
         handleSelectVoice(selector);
       })
-      .catch((err) => console.warn("Voice generation failed:", err))
+      .catch((err) => {
+        console.warn("Voice generation failed:", err);
+        setVoiceProblem(err instanceof Error ? err.message : "The audio could not be made.");
+      })
       .finally(() => setGeneratingVoices((g) => {
         const next = { ...g };
         delete next[selector];
         return next;
       }));
-  }, [publicView, id, handleSelectVoice]);
+  }, [publicView, id, currentLevel, handleSelectVoice]);
 
   const syncTriggeredRef = useRef<string | null>(null);
   const fullSyncDocHasDataRef = useRef(false);
@@ -465,7 +465,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   // "Ready to play at the highest quality, instantly": full-tier audio is
   // cached AND the word-timestamp sync doc exists, so highlighting tracks
   // exactly from the first press without any on-demand generation.
-  const playReady = !!knownAudioUrls.full
+  const playReady = speaksHere || !!knownAudioUrls.full
     && !!(fullWordTimestamps && fullWordTimestamps.length > 0);
 
   useEffect(() => {
@@ -539,10 +539,6 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
       console.warn("Sync trigger failed:", err),
     );
   }, [id, currentLevel, audioQuality, fullKeySuffix, publicView, online]);
-
-  const wordTimestamps = audioQuality === "full" ? fullWordTimestamps
-    : audioQuality === "fast" ? fastWordTimestamps
-    : null;
 
   const seeHtml = useMemo(() => {
     if (!article?.fullHtml) return "";
@@ -623,10 +619,11 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     if (!started || currentLevel !== "full") return;
     if (earsAvailable) {
       setViewMode("ears");
-    } else if (earsBuildable && !publicView) {
+    } else if (earsBuildable && !publicView && !speaksHere) {
+      // Not under the browser's voice: new text would stop it in mid-sentence.
       triggerEarsBuild();
     }
-  }, [audioPlaying, currentLevel, earsAvailable, earsBuildable, triggerEarsBuild, publicView]);
+  }, [audioPlaying, currentLevel, earsAvailable, earsBuildable, triggerEarsBuild, publicView, speaksHere]);
 
   const currentText = useCallback((): string => {
     if (!article) return "";
@@ -649,6 +646,21 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     return currentText();
   }, [currentLevel, seeHtml, currentText]);
 
+  // What the browser's own voice reads: the text made for listening, else the
+  // article as it is drawn.
+  const spoken = useMemo(() => {
+    if (!speaksHere) return null;
+    if (currentLevel !== "full") return spokenText(currentText());
+    if (article?.earText) return spokenText(article.earText);
+    const html = hearHtml || seeHtml;
+    return html ? spokenHtml(html) : spokenText(currentText());
+  }, [speaksHere, currentLevel, currentText, article?.earText, hearHtml, seeHtml]);
+
+  const wordTimestamps = useMemo(
+    () => (spoken ? timesOf(spoken) : audioQuality === "full" ? fullWordTimestamps : audioQuality === "fast" ? fastWordTimestamps : null),
+    [spoken, audioQuality, fullWordTimestamps, fastWordTimestamps],
+  );
+
   // Build ear→eye mapping when we have earText and compute the
   // eye-space version of word timestamps for visual highlighting.
   const eyeText = useMemo(() => {
@@ -660,11 +672,20 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     return currentText();
   }, [currentLevel, seeHtml, currentText]);
 
+  const earsDomText = useMemo(() => {
+    if (!hearHtml) return "";
+    const div = document.createElement("div");
+    div.innerHTML = hearHtml;
+    return div.textContent || "";
+  }, [hearHtml]);
+
   const earEyeMap = useMemo<EarEyeMap[]>(() => {
-    const ear = article?.earText;
+    if (currentLevel !== "full") return [];
+    // Without earText the browser's voice reads what the ears view draws.
+    const ear = article?.earText || (speaksHere ? earsDomText : "");
     if (!ear || !eyeText) return [];
     return buildEarEyeMapping(ear, eyeText);
-  }, [article?.earText, eyeText]);
+  }, [article?.earText, eyeText, currentLevel, speaksHere, earsDomText]);
 
   const remappedTimestamps = useMemo(() => {
     if (!wordTimestamps || wordTimestamps.length === 0) return wordTimestamps;
@@ -676,13 +697,6 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   // that same text — so this is a near-identity map that only absorbs
   // whitespace drift (e.g. paragraph joins) between earText and the rendered
   // DOM text. No fuzzy ear->eye remap here.
-  const earsDomText = useMemo(() => {
-    if (!hearHtml) return "";
-    const div = document.createElement("div");
-    div.innerHTML = hearHtml;
-    return div.textContent || "";
-  }, [hearHtml]);
-
   const earsTimestamps = useMemo(() => {
     if (!wordTimestamps || wordTimestamps.length === 0) return wordTimestamps;
     const ear = article?.earText;
@@ -788,13 +802,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
 
   const handleGenerateTts = async (level: string) => {
     if (!id) throw new Error("No article ID");
-    // Honor the article's selected voice (empty selector => settings default).
-    return generateTts(id, level, { voice: activeVoice || undefined });
-  };
-
-  const handleGenerateFastTts = async (level: string) => {
-    if (!id) throw new Error("No article ID");
-    return generateFastTts(id, level);
+    return generateTts(id, level, { voice: activeVoice });
   };
 
 
@@ -890,7 +898,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
 
   return (
     <>
-      <main style={{ maxWidth: "48rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", paddingBottom: focus ? "4rem" : footerCollapsed ? "4rem" : "8rem", overflowX: "hidden" }}>
+      <main data-private style={{ maxWidth: "48rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", paddingBottom: "1rem", overflowX: "hidden" }}>
         {/* Hero Image */}
         {article.imageUrl ? (
           <div
@@ -923,7 +931,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
               className="bg-(--color-surface) dark:bg-(--color-dark-surface) border border-(--color-border) dark:border-(--color-dark-border) text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-all cursor-pointer"
               style={{ padding: "0.5rem 0.75rem", borderRadius: "0.5rem", fontSize: "0.75rem" }}
             >
-              Retry image generation
+              Draw a picture
             </button>
           </div>
         ) : null}
@@ -1049,6 +1057,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
             onSelectTier={setSelectedTier}
             hasSyncData={cloudSyncPresent}
             fullKeySuffix={fullKeySuffix}
+            voice={isPicked(activeVoice) ? activeVoice : ""}
             onHtmlPdfRegenerateStart={() => navigate("/")}
           />
           {fullVoiceId && (
@@ -1165,10 +1174,12 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
 
       {/* Fixed Footer */}
       <footer
+        ref={bottomBar}
+        data-public
         className="bg-(--color-paper)/95 dark:bg-(--color-dark-paper)/95 border-t border-(--color-border) dark:border-(--color-dark-border)"
         style={{
           position: "fixed",
-          bottom: 0,
+          bottom: "var(--wikiware-room, 0px)",
           left: 0,
           right: 0,
           zIndex: 50,
@@ -1287,7 +1298,8 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
                   generatingVoices={generatingVoices}
                   onSelect={handleSelectVoice}
                   onGenerate={publicView ? undefined : handleGenerateVoice}
-                  activeNeedsSync={!publicView && !!knownAudioUrls.full && !(fullWordTimestamps && fullWordTimestamps.length > 0)}
+                  activeNeedsSync={!publicView && !speaksHere && !!knownAudioUrls.full && !(fullWordTimestamps && fullWordTimestamps.length > 0)}
+                  problem={voiceProblem}
                   onRetrySync={publicView || !id ? undefined : () => {
                     syncTriggeredRef.current = null;
                     triggerTtsSync(id, currentLevel, fullKeySuffix).catch((err) =>
@@ -1295,27 +1307,36 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
                   }}
                 />
               )}
-              <AudioPlayer
-                articleId={article.id}
-                currentText={ttsText}
-                currentLevel={currentLevel}
-                savedPosition={publicView ? 0 : resolveTtsPosition(article, currentLevel)}
-                onGenerateTts={handleGenerateTts}
-                onGenerateFastTts={handleGenerateFastTts}
-                ttsFastModel={ttsFastModel}
-                onSavePosition={publicView ? () => {} : handleSaveTtsPosition}
-                onProgress={handleAudioProgress}
-                seekFractionRef={seekRef}
-                startPlaybackRef={startPlaybackRef}
-                togglePlaybackRef={togglePlaybackRef}
-                forceTier={publicView ? "full" : selectedTier}
-                knownAudioUrls={knownAudioUrls}
-                playOnly={publicView}
-                fallbackDurationSec={fallbackDurationSec}
-                fullKeySuffix={fullKeySuffix}
-                articleTitle={article.title}
-                artworkUrl={article.imageUrl}
-              />
+              {spoken ? (
+                <SpeechPlayer
+                  textKey={`${article.id}:${currentLevel}`}
+                  spoken={spoken}
+                  onProgress={handleAudioProgress}
+                  seekFractionRef={seekRef}
+                  startPlaybackRef={startPlaybackRef}
+                  togglePlaybackRef={togglePlaybackRef}
+                />
+              ) : (
+                <AudioPlayer
+                  articleId={article.id}
+                  currentText={ttsText}
+                  currentLevel={currentLevel}
+                  savedPosition={publicView ? 0 : resolveTtsPosition(article, currentLevel)}
+                  onGenerateTts={isPicked(activeVoice) ? handleGenerateTts : undefined}
+                  onSavePosition={publicView ? () => {} : handleSaveTtsPosition}
+                  onProgress={handleAudioProgress}
+                  seekFractionRef={seekRef}
+                  startPlaybackRef={startPlaybackRef}
+                  togglePlaybackRef={togglePlaybackRef}
+                  forceTier={publicView ? "full" : selectedTier}
+                  knownAudioUrls={knownAudioUrls}
+                  playOnly={publicView}
+                  fallbackDurationSec={fallbackDurationSec}
+                  fullKeySuffix={fullKeySuffix}
+                  articleTitle={article.title}
+                  artworkUrl={article.imageUrl}
+                />
+              )}
             </div>
           </div>
 

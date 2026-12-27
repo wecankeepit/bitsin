@@ -2,7 +2,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { timingSafeEqual } from "crypto";
-import { clearSettingsCache, type VoiceSkin } from "./openrouter";
+import type { VoiceSkin } from "./openrouter";
 
 const voiceCallbackSecret = defineSecret("VOICE_CALLBACK_SECRET");
 
@@ -65,7 +65,6 @@ export const voiceTrainingCallback = onRequest(
       updates[`voiceSkins.${voiceId}.error`] = body.error || "Training failed";
     }
     await docRef.update(updates);
-    clearSettingsCache(uid);
 
     res.status(200).json({ ok: true });
   },

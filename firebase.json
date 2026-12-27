@@ -3,6 +3,10 @@
     "public": "frontend/dist",
     "rewrites": [
       {
+        "source": "/or/**",
+        "function": { "functionId": "wikiware", "region": "us-central1" }
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }
@@ -62,6 +66,22 @@
         "__pycache__",
         ".git"
       ]
+    },
+    {
+      "source": "functions-visitor",
+      "codebase": "visitor",
+      "runtime": "nodejs22",
+      "predeploy": [
+        "npm --prefix \"$RESOURCE_DIR\" ci --omit=dev"
+      ],
+      "ignore": [
+        "node_modules",
+        ".git",
+        "*.log",
+        "*.local",
+        "test/**",
+        "*.test.js"
+      ]
     }
   ],
   "firestore": {
@@ -72,6 +92,9 @@
     "rules": "storage.rules"
   },
   "emulators": {
+    "auth": { "port": 9099 },
+    "firestore": { "port": 8080 },
+    "storage": { "port": 9199 },
     "ui": { "enabled": true }
   }
 }

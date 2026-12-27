@@ -1,6 +1,13 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { marked } from "marked";
+import DOMPurify from "dompurify";
 import type { ChatMessage } from "../types";
+
+/** An answer may repeat what a stranger's article says, so only plain formatting gets through: no pictures, which would call out to somewhere, no forms, no scripts. */
+const safeHtml = (markdown: string) => DOMPurify.sanitize(marked.parse(markdown) as string, {
+  ALLOWED_TAGS: ["p", "br", "strong", "em", "b", "i", "del", "code", "pre", "ul", "ol", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "a", "table", "thead", "tbody", "tr", "th", "td", "sup", "sub"],
+  ALLOWED_ATTR: ["href", "title", "start"],
+});
 
 interface ChatHistoryProps {
   messages: ChatMessage[];
@@ -34,7 +41,7 @@ export function ChatHistory({ messages, loading }: ChatHistoryProps) {
             <div
               className="max-w-[85%] text-sm chat-markdown"
               dangerouslySetInnerHTML={{
-                __html: marked.parse(msg.content) as string,
+                __html: safeHtml(msg.content),
               }}
             />
           )}

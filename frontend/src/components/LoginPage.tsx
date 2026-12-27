@@ -21,19 +21,19 @@ export default function LoginPage() {
     try {
       await signInWithPopup(auth, provider);
     } catch (err: any) {
-      if (err.code === "auth/popup-blocked" || err.code === "auth/popup-closed-by-user") {
+      if (err.code === "auth/popup-blocked") {
         try {
           await signInWithRedirect(auth, provider);
           return;
         } catch (redirectErr: any) {
           console.error("Redirect login failed:", redirectErr);
-          setError(redirectErr.message || "Sign-in failed");
+          setError("Google sign-in did not work. Allow this page to open a window, and try again.");
           setLoading(false);
           return;
         }
       }
       console.error("Login failed:", err);
-      setError(err.message || "Sign-in failed");
+      if (!/popup-closed-by-user|cancelled-popup-request/.test(err.code)) setError("Google sign-in did not work. Try again.");
       setLoading(false);
     }
   };
@@ -46,20 +46,25 @@ export default function LoginPage() {
       await signInWithEmailAndPassword(auth, email.trim(), password);
     } catch (err: any) {
       console.error("Email login failed:", err);
-      setError(err.message || "Sign-in failed");
+      setError(/network/.test(err.code) ? "The connection was lost. Try again." : "That email and password don't match an account here. New readers sign in with Google.");
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
-      <div className="text-center max-w-sm px-6 w-full">
+    <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
+      <div data-public className="text-center max-w-sm px-6 py-8 w-full">
         <h1 className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">
           bitsin
         </h1>
-        <p className="text-(--color-muted) dark:text-(--color-dark-muted) mb-8 text-sm">
+        <p className="text-(--color-muted) dark:text-(--color-dark-muted) mb-6 text-sm">
           your personal reading room
         </p>
+        <ul className="text-sm text-left text-(--color-ink) dark:text-(--color-dark-ink) mb-8 space-y-2 list-disc pl-5">
+          <li>Add a web page, a PDF or any text. Your library is yours alone.</li>
+          <li>Read it in full, or shortened to a half, a paragraph or a single sentence.</li>
+          <li>Listen to it, and ask questions about it.</li>
+        </ul>
         <button
           onClick={handleLogin}
           disabled={loading}
@@ -67,6 +72,10 @@ export default function LoginPage() {
         >
           {loading ? "Signing in..." : "Sign in with Google"}
         </button>
+
+        <p className="mt-3 text-xs text-(--color-muted) dark:text-(--color-dark-muted)">
+          Free for anyone. Free AI models answer, or an AI account you already have.
+        </p>
 
         {showEmail ? (
           <form onSubmit={handleEmailLogin} className="mt-4 space-y-2 text-left">
@@ -104,7 +113,7 @@ export default function LoginPage() {
         )}
 
         {error && (
-          <p className="mt-3 text-xs text-red-400 text-center">{error}</p>
+          <p className="mt-3 text-xs text-red-700 dark:text-red-300 text-center">{error}</p>
         )}
       </div>
     </div>

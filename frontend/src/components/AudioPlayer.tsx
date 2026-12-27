@@ -1,21 +1,22 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import type { SummaryLevel } from "../types";
 import { getCachedAudio, createBlobUrl, cacheAudioInBackground } from "../services/cache";
-import { correctTtsDuration, fetchStreamTts } from "../services/api";
+import { correctTtsDuration } from "../services/api";
 import { useOnline } from "../hooks/useOnline";
 
-type TtsQuality = "preview" | "fast" | "full" | null;
+type TtsQuality = "fast" | "full" | null;
+
+export type PlayerProgress = (fraction: number, playing: boolean, audioLoaded: boolean, generating: boolean, audioDuration: number, quality: string | null, currentTimeSec: number) => void;
 
 interface Props {
   articleId: string;
   currentText: string;
   currentLevel: SummaryLevel;
   savedPosition: number;
-  onGenerateTts: (level: string) => Promise<{ audioUrl: string }>;
-  onGenerateFastTts?: (level: string) => Promise<{ audioUrl: string }>;
-  ttsFastModel?: string;
+  /** Makes the audio in the picked voice; left out when none is picked, and then only audio that exists is played. */
+  onGenerateTts?: (level: string) => Promise<{ audioUrl: string }>;
   onSavePosition: (level: SummaryLevel, position: number) => void;
-  onProgress?: (fraction: number, playing: boolean, audioLoaded: boolean, generating: boolean, audioDuration: number, quality: string | null, currentTimeSec: number) => void;
+  onProgress?: PlayerProgress;
   fallbackDurationSec?: number;
   seekFractionRef?: React.MutableRefObject<((fraction: number) => void) | null>;
   startPlaybackRef?: React.MutableRefObject<((fraction?: number) => Promise<void>) | null>;
@@ -47,8 +48,6 @@ export default function AudioPlayer({
   currentLevel,
   savedPosition,
   onGenerateTts,
-  onGenerateFastTts,
-  ttsFastModel,
   onSavePosition,
   onProgress,
   seekFractionRef,
@@ -355,109 +354,21 @@ export default function AudioPlayer({
     await generateAndPlay();
   };
 
-  const isStreamingModel = ttsFastModel?.startsWith("fal/elevenlabs") && ttsFastModel.includes("turbo");
-
-  const startStreamingPlayback = useCallback(async (startFraction?: number) => {
-    destroyAudio();
-    setGenerating(true);
-    setError(null);
-    setQuality("fast");
-    activeQualityRef.current = "fast";
-
-    const audio = new Audio();
-    audio.playbackRate = speed;
-    audioRef.current = audio;
-
-    const chunks: ArrayBuffer[] = [];
-    let streamDone = false;
-    let blobUrl: string | null = null;
-
-    const fullPromise = onGenerateTts(currentLevel);
-
-    try {
-      await fetchStreamTts(articleId, currentLevel, (chunk) => {
-        chunks.push(new Uint8Array(chunk).buffer as ArrayBuffer);
-        if (!blobUrl) {
-          const blob = new Blob(chunks, { type: "audio/mpeg" });
-          blobUrl = URL.createObjectURL(blob);
-          blobUrlsRef.current.push(blobUrl);
-          audio.src = blobUrl;
-          setAudioUrl(blobUrl);
-          setGenerating(false);
-          audio.play().then(() => setPlaying(true)).catch(console.warn);
-          saveIntervalRef.current = setInterval(savePosition, 10000);
-        } else {
-          URL.revokeObjectURL(blobUrl);
-          const idx = blobUrlsRef.current.indexOf(blobUrl);
-          if (idx >= 0) blobUrlsRef.current.splice(idx, 1);
-          const blob = new Blob(chunks, { type: "audio/mpeg" });
-          const pos = audio.currentTime;
-          const wasPlaying = !audio.paused;
-          blobUrl = URL.createObjectURL(blob);
-          blobUrlsRef.current.push(blobUrl);
-          audio.src = blobUrl;
-          audio.currentTime = pos;
-          if (wasPlaying) audio.play().catch(console.warn);
-        }
-      });
-      streamDone = true;
-
-      if (chunks.length > 0) {
-        const finalBlob = new Blob(chunks, { type: "audio/mpeg" });
-        if (blobUrl) {
-          URL.revokeObjectURL(blobUrl);
-          const idx = blobUrlsRef.current.indexOf(blobUrl);
-          if (idx >= 0) blobUrlsRef.current.splice(idx, 1);
-        }
-        const finalUrl = URL.createObjectURL(finalBlob);
-        blobUrlsRef.current.push(finalUrl);
-        const pos = audio.currentTime;
-        const wasPlaying = !audio.paused;
-        audio.src = finalUrl;
-        audio.currentTime = pos;
-        setAudioUrl(finalUrl);
-        if (wasPlaying) audio.play().catch(console.warn);
-      }
-    } catch (err) {
-      if (!streamDone && chunks.length === 0) {
-        setError("Failed to stream audio");
-        console.error("Stream TTS error:", err);
-        setGenerating(false);
-      }
-    }
-
-    audio.addEventListener("timeupdate", () => setCurrentTime(audio.currentTime));
-    audio.addEventListener("loadedmetadata", () => setDuration(audio.duration));
-    audio.addEventListener("ended", () => { setPlaying(false); savePosition(); });
-    audio.addEventListener("error", () => { if (!streamDone) { setError("Audio playback error"); setPlaying(false); } });
-
-    fullPromise
-      .then((result) => {
-        if (activeQualityRef.current !== "full") {
-          switchToUrl(result.audioUrl, "full", true);
-        }
-      })
-      .catch((err) => console.warn("Full TTS failed:", err));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [articleId, currentLevel, speed, onGenerateTts, savePosition, destroyAudio, switchToUrl]);
-
   const generateAndPlay = async (startFraction?: number) => {
     pendingStartFraction.current = startFraction ?? null;
     setGenerating(true);
     setError(null);
     activeQualityRef.current = null;
 
-    const cachedFull = await getCachedAudio(articleId, currentLevel, "full", fullKeySuffix)
-      // `gemini` is the pre-voice full tier — default voice only.
-      || (fullKeySuffix ? null : await getCachedAudio(articleId, currentLevel, "gemini"));
-    if (cachedFull) {
-      const blobUrl = createBlobUrl(cachedFull.blob);
+    const begin = async (source: string | Blob, tier: "fast" | "full") => {
+      const url = typeof source === "string" ? source : createBlobUrl(source);
       const sf = pendingStartFraction.current;
       pendingStartFraction.current = null;
-      const audio = createAndSetupAudio(blobUrl, sf);
-      blobUrlsRef.current.push(blobUrl);
-      setQuality("full");
-      activeQualityRef.current = "full";
+      const audio = createAndSetupAudio(url, sf);
+      // Only now: setting up revokes every blob URL registered before it.
+      if (typeof source !== "string") blobUrlsRef.current.push(url);
+      setQuality(tier);
+      activeQualityRef.current = tier;
       setGenerating(false);
       try {
         await audio.play();
@@ -465,117 +376,37 @@ export default function AudioPlayer({
       } catch (e) {
         console.warn("Playback blocked:", e);
       }
+      clearInterval(saveIntervalRef.current);
       saveIntervalRef.current = setInterval(savePosition, 10000);
-      return;
-    }
+    };
+
+    const cachedFull = await getCachedAudio(articleId, currentLevel, "full", fullKeySuffix)
+      // `gemini` is the pre-voice full tier — audio without a voice's name only.
+      || (fullKeySuffix ? null : await getCachedAudio(articleId, currentLevel, "gemini"));
+    if (cachedFull) return begin(cachedFull.blob, "full");
+    // From here only a stored copy on this device works without a network: everything else would hang.
+    if (online && knownAudioUrls?.full) return begin(knownAudioUrls.full, "full");
 
     const cachedFast = await getCachedAudio(articleId, currentLevel, "fast");
-    if (cachedFast) {
-      const blobUrl = createBlobUrl(cachedFast.blob);
-      const sf = pendingStartFraction.current;
-      pendingStartFraction.current = null;
-      const audio = createAndSetupAudio(blobUrl, sf);
-      blobUrlsRef.current.push(blobUrl);
-      setQuality("fast");
-      activeQualityRef.current = "fast";
-      setGenerating(false);
-      try {
-        await audio.play();
-        setPlaying(true);
-      } catch (e) {
-        console.warn("Playback blocked:", e);
-      }
-      saveIntervalRef.current = setInterval(savePosition, 10000);
-
-      if (online) {
-        onGenerateTts(currentLevel)
-          .then((result) => switchToUrl(result.audioUrl, "full", true))
-          .catch((err) => console.warn("Full TTS failed:", err));
+    const fast = cachedFast?.blob || (online ? knownAudioUrls?.fast : undefined);
+    if (fast) await begin(fast, "fast");
+    if (!online || !onGenerateTts) {
+      if (!fast) {
+        setError(online ? "No audio yet. Pick a voice." : "Not available offline");
+        setGenerating(false);
       }
       return;
     }
-
-    // Everything from here needs the network: a stored Storage URL, a
-    // generation callable, or a stream. Offline, they all hang — say so.
-    if (!online) {
-      setError("Not available offline");
-      setGenerating(false);
-      return;
-    }
-
-    // A full rendition already exists in storage (the default voice, or one the
-    // user selected in the voice picker). Play it directly instead of
-    // regenerating — this is what makes switching to an already-generated voice
-    // work without a round-trip.
-    if (knownAudioUrls?.full) {
-      const sf = pendingStartFraction.current;
-      pendingStartFraction.current = null;
-      const audio = createAndSetupAudio(knownAudioUrls.full, sf);
-      setQuality("full");
-      activeQualityRef.current = "full";
-      setGenerating(false);
-      try {
-        await audio.play();
-        setPlaying(true);
-      } catch (e) {
-        console.warn("Playback blocked:", e);
-      }
-      saveIntervalRef.current = setInterval(savePosition, 10000);
-      return;
-    }
-
-    if (isStreamingModel) {
-      await startStreamingPlayback(startFraction);
-      return;
-    }
-
-    type TtsResult = { audioUrl: string; source: "fast" | "full" };
-
-    const fastPromise = onGenerateFastTts
-      ? onGenerateFastTts(currentLevel)
-          .then((r): TtsResult => ({ ...r, source: "fast" }))
-      : null;
-
-    const fullPromise = onGenerateTts(currentLevel)
-      .then((r): TtsResult => ({ ...r, source: "full" }));
-
-    const racers: Promise<TtsResult>[] = [
-      fastPromise,
-      fullPromise,
-    ].filter((p): p is Promise<TtsResult> => p !== null);
-
     try {
-      const first = await Promise.any(racers);
-
-      const sf = pendingStartFraction.current;
-      const audio = createAndSetupAudio(first.audioUrl, sf);
-      pendingStartFraction.current = null;
-      setQuality(first.source);
-      activeQualityRef.current = first.source;
-      setGenerating(false);
-
-      try {
-        await audio.play();
-        setPlaying(true);
-      } catch (playErr) {
-        console.warn("Autoplay blocked:", playErr);
-      }
-
-      saveIntervalRef.current = setInterval(savePosition, 10000);
-
-      if (first.source !== "full") {
-        fullPromise
-          .then((result) => {
-            if (activeQualityRef.current !== "full") {
-              switchToUrl(result.audioUrl, "full", true);
-            }
-          })
-          .catch((err) => console.warn("Full TTS failed, continuing:", err));
-      }
+      const { audioUrl: made } = await onGenerateTts(currentLevel);
+      if (!fast) await begin(made, "full");
+      else if (activeQualityRef.current === "fast") switchToUrl(made, "full", true);
     } catch (err) {
-      setError("Failed to generate audio");
       console.error("TTS error:", err);
-      setGenerating(false);
+      if (!fast) {
+        setError(err instanceof Error ? err.message : "Failed to generate audio");
+        setGenerating(false);
+      }
     }
   };
 
@@ -602,7 +433,7 @@ export default function AudioPlayer({
     }
     await generateAndPlay(fraction);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioUrl, playing, duration, speed, currentText, currentLevel, onGenerateTts, onGenerateFastTts, savedPosition, savePosition, articleId, playOnly, playKnownOnly, online, fullKeySuffix]);
+  }, [audioUrl, playing, duration, speed, currentText, currentLevel, onGenerateTts, knownAudioUrls, savedPosition, savePosition, articleId, playOnly, playKnownOnly, online, fullKeySuffix]);
 
   useEffect(() => {
     if (startPlaybackRef) {

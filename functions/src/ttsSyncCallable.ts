@@ -1,25 +1,18 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
-import { requireAllowedUser } from "./auth";
+import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { MODAL_SECRETS } from "./selfHosted";
 import { generateWordTimestamps } from "./ttsSync";
 
-const modalAlignUrlSecret = defineSecret("MODAL_ALIGN_URL");
-const modalSharedSecret = defineSecret("MODAL_SHARED_SECRET");
-
-/**
- * Callable function to trigger STT-based word timestamp generation for
- * existing Gemini TTS audio. Used when audio was cached but sync data
- * doesn't exist yet (e.g. audio generated before STT sync was implemented).
- */
+/** Word timings for a narration that has none yet. */
 export const generateTtsSync = onCall(
   {
     timeoutSeconds: 600,
     memory: "1GiB",
-    secrets: [modalAlignUrlSecret, modalSharedSecret],
+    secrets: MODAL_SECRETS,
   },
   async (request) => {
-    await requireAllowedUser(request.auth);
+    const uid = await requireAllowedUser(request.auth);
 
     const { articleId, level, voiceSuffix } = request.data as {
       articleId: string;
@@ -45,6 +38,7 @@ export const generateTtsSync = onCall(
     }
 
     const article = snap.data()!;
+    requireOwnArticle(uid, article);
 
     const text = article.earText || article.hearText || article.fullText || "";
     if (!text) {
@@ -70,13 +64,10 @@ export const generateTtsSync = onCall(
     ]);
 
     let audioPath: string;
-    let audioEncoding: "LINEAR16" | "MP3";
     if (wavExists) {
       audioPath = wavPath;
-      audioEncoding = "LINEAR16";
     } else if (mp3Exists) {
       audioPath = mp3Path;
-      audioEncoding = "MP3";
     } else {
       throw new HttpsError(
         "failed-precondition",
@@ -86,12 +77,7 @@ export const generateTtsSync = onCall(
 
     // No stored chunk spans for pre-existing audio, so the aligner uses its
     // self-anchoring window mode.
-    await generateWordTimestamps(
-      articleId, level, audioPath, text, audioEncoding, suffix, undefined,
-      modalAlignUrlSecret.value() && modalSharedSecret.value()
-        ? { url: modalAlignUrlSecret.value(), secret: modalSharedSecret.value() }
-        : undefined,
-    );
+    await generateWordTimestamps(articleId, level, audioPath, text, suffix);
 
     return { success: true };
   },
@@ -106,7 +92,7 @@ export const generateTtsSync = onCall(
 export const deleteTtsSync = onCall(
   { timeoutSeconds: 60 },
   async (request) => {
-    await requireAllowedUser(request.auth);
+    const uid = await requireAllowedUser(request.auth);
 
     const { articleId, level, voiceSuffix } = request.data as {
       articleId: string;
@@ -123,7 +109,9 @@ export const deleteTtsSync = onCall(
       : "";
 
     const db = admin.firestore();
-    const syncCol = db.collection("articles").doc(articleId).collection("ttsSync");
+    const articleRef = db.collection("articles").doc(articleId);
+    requireOwnArticle(uid, (await articleRef.get()).data());
+    const syncCol = articleRef.collection("ttsSync");
     await Promise.all([
       syncCol.doc(`${level}${suffix}`).delete(),
       // No suffix passed ⇒ legacy behavior: also clear the fast-tier sync doc.

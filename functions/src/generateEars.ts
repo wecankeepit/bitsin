@@ -1,24 +1,21 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
-import { requireAllowedUser } from "./auth";
-import { chatCompletion, getUserSettings } from "./openrouter";
+import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { chatCompletion } from "./openrouter";
 import { assembleEars } from "./cleanr/ears";
 import { callAssemble } from "./cleanr/assembleClient";
 import { buildSpokenPrompt, type SpokenFn } from "./cleanr/spoken";
-import { signedReadUrl } from "./voiceCloning";
-
-const geminiApiKeySecret = defineSecret("GEMINI_API_KEY");
+import { signedReadUrl } from "./files";
+import { AI_SECRETS, whoAsks, type Who } from "./who";
 
 /** Symbol-only spoken rewrite for residual notation (drift-verified by the
  * caller). Low temperature; the prompt forbids any non-symbol changes. */
-function makeSpoken(uid: string): SpokenFn {
+function makeSpoken(who: Who): SpokenFn {
   return async (passage: string) => {
     return chatCompletion(
-      uid,
+      who,
       [{ role: "user", content: buildSpokenPrompt(passage) }],
-      "text",
-      { temperature: 0, max_tokens: 4000 },
+      { temperature: 0, max_tokens: 4000, level: 1 },
     );
   };
 }
@@ -39,14 +36,14 @@ export interface EnsureEarsResult {
 /**
  * Build the cleanr ears artifact for an article if it isn't ready yet (or if
  * `force`). Calls hilink's POST /api/cleanr/assemble with the article's stored
- * PDF (signed Storage URL) and the user's OpenRouter key (passthrough — bitsin
- * pays), then runs only the bitsin-local ears assembly + speechify pass and
+ * PDF (signed Storage URL) and what the reader's AI is asked with (`asks`), then runs only the bitsin-local ears assembly + speechify pass and
  * writes `hearHtml` + `earText` + `cleanrMain`/`cleanrMeta`/`cleanrNonlang` +
  * `earsStatus` onto the article. Rebuilding changes `earText`, so prior
  * audio/sync are cleared.
  */
 export async function ensureEars(
   uid: string,
+  asks: () => Who,
   articleId: string,
   force = false,
 ): Promise<EnsureEarsResult> {
@@ -55,6 +52,7 @@ export async function ensureEars(
   const snap = await ref.get();
   if (!snap.exists) throw new HttpsError("not-found", "Article not found.");
   const article = snap.data()!;
+  requireOwnArticle(uid, article);
 
   if (!force && article.earsStatus === "ready" && article.hearHtml && article.earText) {
     return { built: false, reason: "already-ready", earText: article.earText };
@@ -63,16 +61,7 @@ export async function ensureEars(
     return { built: false, reason: "unavailable" };
   }
 
-  // cleanr `assemble` runs cleanr's LLM tagger on the caller's OpenRouter key.
-  // Users on the platform Gemini-only fallback have no key to pass through.
-  const settings = await getUserSettings(uid);
-  if (!settings.openrouterApiKey) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Building ears needs an OpenRouter API key — add one in Settings.",
-    );
-  }
-
+  const who = asks();
   const driveFileName = article.driveFileName as string | undefined;
   if (!driveFileName) {
     await ref.update({ earsStatus: "unavailable" });
@@ -87,13 +76,13 @@ export async function ensureEars(
   }
 
   const pdfUrl = await signedReadUrl(pdfPath, 60);
-  const resp = await callAssemble({ apiKey: settings.openrouterApiKey, pdfUrl });
+  const resp = await callAssemble({ who, pdfUrl });
 
   const artifact = await assembleEars(
     resp.mainText,
     resp.meta,
     resp.nonlang,
-    makeSpoken(uid),
+    makeSpoken(who),
     !!resp.reconciled,
   );
 
@@ -129,14 +118,14 @@ export async function ensureEars(
  * and by pre-processing.
  */
 export const generateEars = onCall(
-  { secrets: [geminiApiKeySecret], timeoutSeconds: 540, memory: "1GiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "1GiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
     const { articleId, force } = request.data as { articleId: string; force?: boolean };
     if (!articleId) {
       throw new HttpsError("invalid-argument", "articleId is required.");
     }
-    const result = await ensureEars(uid, articleId, !!force);
+    const result = await ensureEars(uid, () => whoAsks(uid, request.data), articleId, !!force);
     return result;
   },
 );

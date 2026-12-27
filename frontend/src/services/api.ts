@@ -16,6 +16,7 @@ import {
 } from "firebase/firestore";
 import { ref as storageRef, uploadBytes } from "firebase/storage";
 import { functions, db, auth, storage } from "../firebase";
+import { own } from "../box";
 import type { Article, SummaryLevel, ChatMessage, TtsFileMeta } from "../types";
 
 function tsToDate(val: unknown): Date | undefined {
@@ -205,28 +206,25 @@ export async function clearLastRead(articleId: string): Promise<void> {
   });
 }
 
-export async function summarize(
-  articleId: string,
-  level: SummaryLevel,
-): Promise<string> {
-  const fn = httpsCallable<
-    { articleId: string; level: string },
-    { text: string }
-  >(functions, "summarize");
-  const result = await fn({ articleId, level });
-  return result.data.text;
+/** The functions give an answer nine minutes at most. */
+const ANSWER = 570_000;
+
+/**
+ * Calls a function that asks an AI. The answer comes from the owner's own subscriptions unless OpenRouter was signed in to in the
+ * box at the foot of the page: then a pass for that account, good for five minutes, goes with the call.
+ */
+async function asking<T>(name: string, data: Record<string, unknown>, timeout = ANSWER): Promise<T> {
+  const account = own();
+  const pass = account.on && !account.plans ? await account.pass() : undefined;
+  return (await httpsCallable<Record<string, unknown>, T>(functions, name, { timeout })(pass ? { ...data, pass } : data)).data;
 }
 
-export async function extrapolate(
-  articleId: string,
-  direction: "before" | "after",
-): Promise<string> {
-  const fn = httpsCallable<
-    { articleId: string; direction: string },
-    { text: string }
-  >(functions, "extrapolate");
-  const result = await fn({ articleId, direction });
-  return result.data.text;
+export async function summarize(articleId: string, level: SummaryLevel): Promise<string> {
+  return (await asking<{ text: string }>("summarize", { articleId, level })).text;
+}
+
+export async function extrapolate(articleId: string, direction: "before" | "after"): Promise<string> {
+  return (await asking<{ text: string }>("extrapolate", { articleId, direction })).text;
 }
 
 export async function chatWithArticle(
@@ -234,12 +232,7 @@ export async function chatWithArticle(
   messages: ChatMessage[],
   currentText: string,
 ): Promise<string> {
-  const fn = httpsCallable<
-    { articleId: string; messages: ChatMessage[]; currentText: string },
-    { response: string }
-  >(functions, "chatWithArticle");
-  const result = await fn({ articleId, messages, currentText });
-  return result.data.response;
+  return (await asking<{ response: string }>("chatWithArticle", { articleId, messages, currentText })).response;
 }
 
 export async function generateTts(
@@ -251,74 +244,14 @@ export async function generateTts(
     { articleId: string; level: string; force?: boolean; voice?: string },
     { audioUrl: string; durationSec?: number; key?: string }
   >(functions, "generateTts", { timeout: 1_800_000 });
-  // A "voice:{id}" or built-in model selector overrides the user's settings
-  // default for this one render. Empty/undefined falls back to the default.
+  // "voice:{id}" or "model:{id}"; without one, the voice picked in Settings.
   const voice = opts?.voice || undefined;
   const result = await fn({ articleId, level, force: opts?.force, voice });
   return result.data;
 }
 
-export async function generateFastTts(
-  articleId: string,
-  level: string,
-  opts?: { force?: boolean },
-): Promise<{ audioUrl: string }> {
-  const fn = httpsCallable<
-    { articleId: string; level: string; force?: boolean },
-    { audioUrl: string }
-  >(functions, "generateFastTts", { timeout: 300_000 });
-  const result = await fn({ articleId, level, force: opts?.force });
-  return result.data;
-}
-
-
-function getStreamTtsUrl(): string {
-  const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID;
-  return `https://us-central1-${projectId}.cloudfunctions.net/streamTts`;
-}
-
-export async function fetchStreamTts(
-  articleId: string,
-  level: string,
-  onChunk: (chunk: Uint8Array) => void,
-): Promise<void> {
-  const user = auth.currentUser;
-  if (!user) throw new Error("Not authenticated");
-  const idToken = await user.getIdToken();
-
-  const resp = await fetch(getStreamTtsUrl(), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({ articleId, level }),
-  });
-
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`Stream TTS failed: ${resp.status} ${text}`);
-  }
-
-  const reader = resp.body?.getReader();
-  if (!reader) throw new Error("No response body");
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) onChunk(value);
-  }
-}
-
-export async function generateArticleImage(
-  articleId: string,
-): Promise<{ imageUrl: string; imageDark?: boolean }> {
-  const fn = httpsCallable<
-    { articleId: string },
-    { imageUrl: string; imageDark?: boolean }
-  >(functions, "generateArticleImage", { timeout: 120_000 });
-  const result = await fn({ articleId });
-  return result.data;
+export async function generateArticleImage(articleId: string): Promise<{ imageUrl: string; imageDark?: boolean }> {
+  return asking("generateArticleImage", { articleId });
 }
 
 /**
@@ -387,26 +320,11 @@ export interface SyncResult {
 }
 
 export async function syncDrive(): Promise<SyncResult> {
-  const fn = httpsCallable<Record<string, never>, SyncResult>(
-    functions,
-    "sync_drive",
-    { timeout: 600_000 },
-  );
-  const result = await fn({});
-  return result.data;
+  return asking("sync_drive", {}, 1_800_000);
 }
 
-export async function bulkSync(
-  scanLimit = 500,
-  batchSize = 25,
-): Promise<SyncResult> {
-  const fn = httpsCallable<{ scanLimit: number; batchSize: number }, SyncResult>(
-    functions,
-    "bulk_sync",
-    { timeout: 1_800_000 },
-  );
-  const result = await fn({ scanLimit, batchSize });
-  return result.data;
+export async function bulkSync(scanLimit = 500, batchSize = 25): Promise<SyncResult> {
+  return asking("bulk_sync", { scanLimit, batchSize }, 1_800_000);
 }
 
 // --- Batch Processing ---
@@ -414,12 +332,7 @@ export async function bulkSync(
 export async function reprocessArticle(
   articleId: string,
 ): Promise<{ articleId: string; title: string; pipeline: string }> {
-  const fn = httpsCallable<
-    { articleId: string },
-    { articleId: string; title: string; pipeline: string }
-  >(functions, "reprocess_article", { timeout: 1_800_000 });
-  const result = await fn({ articleId });
-  return result.data;
+  return asking("reprocess_article", { articleId }, 1_800_000);
 }
 
 export interface GenerateEarsResult {
@@ -428,16 +341,8 @@ export interface GenerateEarsResult {
   earText?: string;
 }
 
-export async function generateEars(
-  articleId: string,
-  opts?: { force?: boolean },
-): Promise<GenerateEarsResult> {
-  const fn = httpsCallable<
-    { articleId: string; force?: boolean },
-    GenerateEarsResult
-  >(functions, "generateEars", { timeout: 540_000 });
-  const result = await fn({ articleId, force: opts?.force });
-  return result.data;
+export async function generateEars(articleId: string, opts?: { force?: boolean }): Promise<GenerateEarsResult> {
+  return asking("generateEars", { articleId, force: opts?.force });
 }
 
 export interface DescribeEarsResult {
@@ -446,13 +351,8 @@ export interface DescribeEarsResult {
   reason?: string;
 }
 
-export async function describeEars(
-  articleId: string,
-): Promise<DescribeEarsResult> {
-  const fn = httpsCallable<{ articleId: string }, DescribeEarsResult>(
-    functions, "describe_ears", { timeout: 900_000 },
-  );
-  return (await fn({ articleId })).data;
+export async function describeEars(articleId: string): Promise<DescribeEarsResult> {
+  return asking("describe_ears", { articleId }, 1_800_000);
 }
 
 // --- Narration queue ------------------------------------------------------
@@ -492,7 +392,9 @@ export async function enqueueNarration(
 export function subscribeNarrationJobs(
   onJobs: (jobs: Record<string, NarrationJob>) => void,
 ): () => void {
-  return onSnapshot(collection(db, "ttsJobs"), (snap) => {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return () => {};
+  return onSnapshot(query(collection(db, "ttsJobs"), where("uid", "==", uid)), (snap) => {
     const out: Record<string, NarrationJob> = {};
     snap.forEach((d) => {
       const v = d.data() as Partial<NarrationJob>;
@@ -507,22 +409,6 @@ export function subscribeNarrationJobs(
     });
     onJobs(out);
   }, (err) => console.warn("narration jobs subscription:", err));
-}
-
-export interface BatchTtsResult {
-  processed: number;
-  skipped: number;
-  errors: string[];
-}
-
-export async function batchTts(
-  articleIds: string[],
-): Promise<BatchTtsResult> {
-  const fn = httpsCallable<{ articleIds: string[] }, BatchTtsResult>(
-    functions, "batchTts", { timeout: 1_800_000 },
-  );
-  const result = await fn({ articleIds });
-  return result.data;
 }
 
 // --- Settings ---
@@ -544,39 +430,31 @@ export interface VoiceSkin {
 export type FinetuneBaseModel = "dots_tts" | "chatterbox";
 
 export interface UserSettingsResponse {
-  hasOpenRouterKey: boolean;
-  hasGeminiKey: boolean;
-  hasDeepInfraKey: boolean;
-  hasFalKey: boolean;
-  hasFishKey: boolean;
+  /** The voice picked to read aloud, "voice:{id}" or "model:{id}"; empty for the browser's own. */
+  narrator: string;
   driveFolderId: string;
-  models: {
-    text: string;
-    vision: string;
-    imageGen: string;
-    ttsFast: string;
-    ttsFull: string;
-  };
   voiceSkins: Record<string, VoiceSkin>;
 }
 
-export interface OpenRouterModelEntry {
+/** A voice Bloomwinnow offers. */
+export interface OfferedVoice {
   id: string;
-  name: string;
+  title: string;
+  tier: "paid" | "free";
+  usdPer1kChars?: number;
+  available: boolean;
+  why?: string;
 }
 
-export interface OpenRouterModelsList {
-  text: OpenRouterModelEntry[];
-  vision: OpenRouterModelEntry[];
-  imageGen: OpenRouterModelEntry[];
+export async function listVoices(): Promise<OfferedVoice[]> {
+  return (await httpsCallable<Record<string, never>, { voices: OfferedVoice[] }>(functions, "listVoices")({})).data.voices;
 }
 
 const SETTINGS_MIRROR_KEY = "bitsin:settings";
 
 /**
  * Settings come from a callable, so they are unreachable offline — and they
- * carry `models.ttsFull`, which is what tells the app *which voice it renders
- * with*. Audio, sync docs and cache keys are all namespaced by that voice, so
+ * carry `narrator`, which is what tells the app *which voice it reads with*. Audio, sync docs and cache keys are all namespaced by that voice, so
  * an app that has forgotten it looks in the wrong slot and reports pinned
  * articles as unavailable. Mirror the last good response and serve it when the
  * callable can't be reached.
@@ -596,7 +474,7 @@ export async function getSettings(): Promise<UserSettingsResponse> {
   } catch (err) {
     try {
       const cached = localStorage.getItem(SETTINGS_MIRROR_KEY);
-      if (cached) return JSON.parse(cached) as UserSettingsResponse;
+      if (cached) return { ...JSON.parse(cached), narrator: JSON.parse(cached).narrator || "" } as UserSettingsResponse;
     } catch {
       // Fall through to the original error — a corrupt mirror is not a reason
       // to report something other than what actually failed.
@@ -606,39 +484,10 @@ export async function getSettings(): Promise<UserSettingsResponse> {
 }
 
 export async function updateUserSettings(
-  data: { driveFolderId?: string; models?: Partial<Record<string, string>> },
+  data: { driveFolderId?: string; narrator?: string },
 ): Promise<void> {
   const fn = httpsCallable(functions, "updateSettings");
   await fn(data);
-}
-
-export async function saveOpenRouterKey(key: string): Promise<void> {
-  const fn = httpsCallable(functions, "saveOpenRouterKey");
-  await fn({ key });
-}
-
-export async function removeOpenRouterKey(): Promise<void> {
-  const fn = httpsCallable(functions, "removeOpenRouterKey");
-  await fn({});
-}
-
-export type ProviderName = "gemini" | "deepinfra" | "fal" | "fish";
-
-export async function saveProviderKey(provider: ProviderName, key: string): Promise<void> {
-  const fn = httpsCallable(functions, "saveProviderKey");
-  await fn({ provider, key });
-}
-
-export async function removeProviderKey(provider: ProviderName): Promise<void> {
-  const fn = httpsCallable(functions, "removeProviderKey");
-  await fn({ provider });
-}
-
-export async function fetchOpenRouterModels(): Promise<OpenRouterModelsList> {
-  const fn = httpsCallable<Record<string, never>, OpenRouterModelsList>(
-    functions, "listOpenRouterModels",
-  );
-  return (await fn({})).data;
 }
 
 export interface WordTimestamp {
@@ -714,33 +563,15 @@ function newVoiceId(): string {
   return `vs_${rand.slice(0, 16)}`;
 }
 
-/**
- * Uploads reference audio to the user's own Storage namespace and registers a
- * cloned voice. Returns the created voice id once the clone is ready.
- */
-export async function createVoiceSkin(
+/** Adds a voice made at Fish Audio, by its id or the address of its page there. */
+export async function addVoice(
   displayName: string,
-  files: File[],
+  remoteVoiceId: string,
   consent: { speakerConsent: boolean; ownsRights: boolean },
 ): Promise<{ voiceId: string; voiceSkin: VoiceSkin }> {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error("Not signed in.");
-
-  const voiceId = newVoiceId();
-  const sourcePaths: string[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    const ext = f.name.toLowerCase().endsWith(".wav") ? "wav" : "mp3";
-    const p = `users/${uid}/voices/${voiceId}/source-${i}.${ext}`;
-    await uploadBytes(storageRef(storage, p), f, { contentType: f.type || `audio/${ext === "wav" ? "wav" : "mpeg"}` });
-    sourcePaths.push(p);
-  }
-
-  const fn = httpsCallable<
-    { voiceId: string; displayName: string; sourcePaths: string[]; consent: typeof consent },
-    { voiceId: string; voiceSkin: VoiceSkin }
-  >(functions, "createVoiceSkin", { timeout: 540_000 });
-  return (await fn({ voiceId, displayName, sourcePaths, consent })).data;
+  return (await httpsCallable<Record<string, unknown>, { voiceId: string; voiceSkin: VoiceSkin }>(functions, "addVoice")(
+    { displayName, remoteVoiceId, consent },
+  )).data;
 }
 
 /**

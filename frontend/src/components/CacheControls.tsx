@@ -16,7 +16,6 @@ import {
   deleteTtsSync,
   reprocessArticle,
   generateTts,
-  generateFastTts,
 } from "../services/api";
 import { useTapActions } from "../hooks/useTapActions";
 import { useOnline } from "../hooks/useOnline";
@@ -39,6 +38,8 @@ interface Props {
   onSelectTier: (tier: "fast" | "full") => void;
   /** Cache-key suffix for a selected custom voice (e.g. "--vs_abc"), or "". */
   fullKeySuffix?: string;
+  /** The picked voice, "voice:{id}" or "model:{id}", that can make the audio again; "" for the browser's own. */
+  voice?: string;
   /** Called when html/pdf regeneration starts, so parent can navigate away. */
   onHtmlPdfRegenerateStart?: () => void;
 }
@@ -87,6 +88,7 @@ export default function CacheControls({
   selectedTier,
   onSelectTier,
   fullKeySuffix = "",
+  voice = "",
   onHtmlPdfRegenerateStart,
 }: Props) {
   const [status, setStatus] = useState<CacheStatus | null>(null);
@@ -178,23 +180,17 @@ export default function CacheControls({
     } finally { setBusy("html", null); }
   };
 
-  const regenAudio = async (tier: "fast" | "full") => {
-    const id = tier;
-    const suffix = suffixFor(tier, fullKeySuffix);
-    setBusy(id, "cloud");
+  const regenAudio = async () => {
+    setBusy("full", "cloud");
     try {
-      try { await deleteCachedAudio(articleId, level, tier, suffix); } catch { /* ok */ }
-      if (tier === "fast") await generateFastTts(articleId, level, { force: true });
-      else await generateTts(articleId, level, { force: true });
-      setBusy(id, "local");
-      const meta = tier === "fast" ? fastMeta : fullMeta;
-      if (meta?.audioUrl) {
-        await downloadAndCacheAudio(meta.audioUrl, articleId, level, tier, meta.durationSec, suffix);
-      }
+      const made = await generateTts(articleId, level, { force: true, voice });
+      await deleteCachedAudio(articleId, level, "full", fullKeySuffix).catch(() => {});
+      setBusy("full", "local");
+      await downloadAndCacheAudio(made.audioUrl, articleId, level, "full", made.durationSec ?? 0, fullKeySuffix);
       await refresh();
     } catch (err) {
-      console.error(`regenAudio(${tier}) failed:`, err);
-    } finally { setBusy(id, null); }
+      console.error("regenAudio failed:", err);
+    } finally { setBusy("full", null); }
   };
 
   const regenSync = async () => {
@@ -219,6 +215,7 @@ export default function CacheControls({
       playTier?: "fast" | "full";
       canToggleLocal: boolean;
       hasCloudAction: boolean;
+      offline?: boolean;
       confirmCopy: { title: string; body: string };
       onToggleLocal: () => void;
       onRegenerate: () => void;
@@ -267,13 +264,11 @@ export default function CacheControls({
         },
         playTier: "fast",
         canToggleLocal: true,
-        hasCloudAction: true,
-        confirmCopy: {
-          title: "Regenerate fast audio",
-          body: "This will delete the current fast audio from the cloud and this device, then regenerate it.\n\nContinue?",
-        },
+        // No voice makes these any more.
+        hasCloudAction: false,
+        confirmCopy: { title: "", body: "" },
         onToggleLocal: () => toggleLocalAudio("fast"),
-        onRegenerate: () => regenAudio("fast"),
+        onRegenerate: () => {},
       });
     }
 
@@ -288,13 +283,13 @@ export default function CacheControls({
         },
         playTier: "full",
         canToggleLocal: true,
-        hasCloudAction: true,
+        hasCloudAction: !!voice,
         confirmCopy: {
           title: "Regenerate slow (HD) audio",
-          body: "This will delete the current slow audio from the cloud and this device, delete sync data, then regenerate both. Slow audio generation can take a few minutes.\n\nContinue?",
+          body: "This reads the whole article again with the same voice, which costs what the voice costs, and makes new sync data. It can take a few minutes.\n\nContinue?",
         },
         onToggleLocal: () => toggleLocalAudio("full"),
-        onRegenerate: () => regenAudio("full"),
+        onRegenerate: () => regenAudio(),
       });
     }
 
@@ -341,13 +336,14 @@ export default function CacheControls({
     if (!online) {
       for (const it of list) {
         it.hasCloudAction = false;
+        it.offline = true;
         it.canToggleLocal = it.id !== "sync" && it.state.localPresent;
       }
     }
 
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, busyMap, ttsFiles, hasSyncData, pdfWordCount, eyesSource, processedAt, fullKeySuffix, online]);
+  }, [status, busyMap, ttsFiles, hasSyncData, pdfWordCount, eyesSource, processedAt, fullKeySuffix, voice, online]);
 
   return (
     <>
@@ -403,6 +399,7 @@ function CacheItem({
     playTier?: "fast" | "full";
     canToggleLocal: boolean;
     hasCloudAction: boolean;
+    offline?: boolean;
     confirmCopy: { title: string; body: string };
     onToggleLocal: () => void;
     onRegenerate: () => void;
@@ -432,7 +429,7 @@ function CacheItem({
   // Using ◐ for the spinner because it has clear rotational asymmetry
   // that reads as "spinning" when rotated.
 
-  const cloudOpacity = busy === "cloud" ? 1 : !item.hasCloudAction ? 0.15 : cloudPresent ? 1 : 0.3;
+  const cloudOpacity = busy === "cloud" ? 1 : item.offline ? 0.15 : cloudPresent ? 1 : 0.3;
   const phoneOpacity = busy === "local" ? 1 : localPresent ? 1 : 0.3;
 
   return (
@@ -448,8 +445,9 @@ function CacheItem({
       title={
         busy === "cloud" ? "Regenerating…" :
         busy === "local" ? "Working locally…" :
-        !item.hasCloudAction
+        item.offline
           ? (localPresent ? "Offline — tap to delete the local copy" : "Offline — not available on this device") :
+        !item.hasCloudAction ? (localPresent ? "Tap to delete local copy" : "Tap to download to this device") :
         !cloudPresent && item.id !== "sync" ? "Not yet available on server" :
         item.id === "sync"
           ? (cloudPresent ? "Tap to delete sync; double-click / long-press to regenerate" : "Tap to generate sync data")
