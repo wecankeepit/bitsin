@@ -40,6 +40,7 @@ test("a question and a picture on the subscriptions name no money", async () => 
   assert.equal(text.auth, "Bearer bw_test");
   assert.deepEqual(text.body.need, { out: "text", level: 1 });
   assert.deepEqual(picture.body.need, { out: "image" });
+  assert.equal(picture.body.first, "openai");
   for (const { body } of [text, picture]) assert.equal(body.spend, undefined);
 });
 

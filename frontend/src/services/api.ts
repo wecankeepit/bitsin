@@ -251,7 +251,7 @@ export async function generateTts(
 }
 
 export async function generateArticleImage(articleId: string): Promise<{ imageUrl: string; imageDark?: boolean }> {
-  return asking("generateArticleImage", { articleId });
+  return asking("generateArticleImage", { articleId }, 900_000);
 }
 
 /**

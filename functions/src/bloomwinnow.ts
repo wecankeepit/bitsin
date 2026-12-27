@@ -88,8 +88,9 @@ async function fetched(from: unknown): Promise<{ data: Buffer; mime: string }> {
   return { data: Buffer.from(await res.arrayBuffer()), mime: mime || res.headers.get("content-type") || "" };
 }
 
+/** ChatGPT takes about four minutes for one, and pictures wait for each other. Gemini's page draws only when ChatGPT can't take it. */
 export const askPicture = async (key: string, prompt: string) =>
-  fetched((await ask(key, { need: { out: "image" }, prompt })).image);
+  fetched((await ask(key, { need: { out: "image" }, prompt, first: "openai" }, { ms: 780_000 })).image);
 
 /** One line of bloomwinnow's list (§15.26). `takesId`: it reads with a voice made beforehand at the service, named by its id. */
 export interface Voice {
