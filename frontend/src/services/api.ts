@@ -342,7 +342,7 @@ export interface GenerateEarsResult {
 }
 
 export async function generateEars(articleId: string, opts?: { force?: boolean }): Promise<GenerateEarsResult> {
-  return asking("generateEars", { articleId, force: opts?.force });
+  return asking("generateEars", { articleId, force: opts?.force }, 1_800_000);
 }
 
 export interface DescribeEarsResult {

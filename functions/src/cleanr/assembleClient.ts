@@ -5,9 +5,10 @@
 
 import type { Who } from "../who";
 
+// The function's own address: hilink.app and hilink-web.web.app stand behind Firebase Hosting, which ends a request after 60 seconds.
 const ASSEMBLE_URL = process.env.CLEANR_BASE_URL
   ? `${process.env.CLEANR_BASE_URL.replace(/\/$/, "")}/api/cleanr/assemble`
-  : "https://hilink-web.web.app/api/cleanr/assemble";
+  : "https://us-central1-hilink-web.cloudfunctions.net/cleanrAssemble";
 
 export interface AssembleMeta {
   index: string;

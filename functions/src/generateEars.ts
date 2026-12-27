@@ -118,7 +118,7 @@ export async function ensureEars(
  * and by pre-processing.
  */
 export const generateEars = onCall(
-  { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "1GiB" },
+  { secrets: AI_SECRETS, timeoutSeconds: 1800, memory: "1GiB" },
   async (request) => {
     const uid = await requireAllowedUser(request.auth);
     const { articleId, force } = request.data as { articleId: string; force?: boolean };
