@@ -667,3 +667,12 @@ body {
     max-width: 40%;
   }
 }
+
+/* An iPhone zooms the page into a field whose letters are smaller than 16 px. */
+@media (pointer: coarse) {
+  input:not([type='checkbox'], [type='radio'], [type='range']),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
+}

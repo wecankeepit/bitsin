@@ -23,6 +23,7 @@ export function startBox(): void {
     site: "bitsin",
     server: `${SERVER}/wikiware`,
     gateway: BLOOMWINNOW,
+    tab: BLOOMWINNOW.tab,
     words: "public",
     watch: { words: "public" },
     protect: ["[data-keep]"],

@@ -27,7 +27,7 @@ const { site: SITE, secrets } = require("./wikiware.settings");
 const { say } = library;
 const MOST_PDF = 12 * 1024 * 1024;
 const ADDS_A_DAY = 40;
-const USED_UP = "Today’s free AI is used up. It comes back at midnight UTC, or you can use AI you’ve already paid for.";
+const USED_UP = "Today’s free AI is used up. It comes back at midnight UTC, or you can use your own AI, free or paid.";
 
 const gatewayDoc = () => admin.firestore().doc("wikiwarePrivate/gateway");
 const signIn = free.member({ store: { load: async () => (await gatewayDoc().get()).data()?.refresh, save: (refresh) => gatewayDoc().set({ refresh }) } });
@@ -75,7 +75,7 @@ async function question({ prompt, read }, { body, uid, address, started }) {
     console.warn("[reader] no answer:", error.message, error.detail || "");
     if (error instanceof free.UsedUp) throw say(USED_UP, 503);
     if (error.account) throw Object.assign(say(error.message, 502), held ? { account: error.account } : {});
-    throw say(own ? "No answer came. Try again." : "Free AI can’t answer right now. Try again later, or use AI you’ve already paid for.", 503);
+    throw say(own ? "No answer came. Try again." : "Free AI can’t answer right now. Try again later, or use your own AI, free or paid.", 503);
   }
 }
 const waits = (got) => typeof got.ask === "string";
