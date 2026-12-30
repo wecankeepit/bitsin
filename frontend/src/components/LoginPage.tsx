@@ -52,7 +52,7 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
+    <main className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
       <div data-public className="text-center max-w-sm px-6 py-8 w-full">
         <h1 className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">
           bitsin
@@ -116,6 +116,6 @@ export default function LoginPage() {
           <p className="mt-3 text-xs text-red-700 dark:text-red-300 text-center">{error}</p>
         )}
       </div>
-    </div>
+    </main>
   );
 }

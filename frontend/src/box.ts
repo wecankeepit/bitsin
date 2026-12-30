@@ -20,7 +20,6 @@ const listeners = new Set<() => void>();
 export function startBox(): void {
   site = startSite({
     name: "bitsin",
-    site: "bitsin",
     server: `${SERVER}/wikiware`,
     gateway: BLOOMWINNOW,
     tab: BLOOMWINNOW.tab,
