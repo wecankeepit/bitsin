@@ -16,7 +16,9 @@ const API = "https://www.googleapis.com/drive/v3/files", UPLOAD = "https://www.g
 const DOC = "application/vnd.google-apps.document", FOLDER = "application/vnd.google-apps.folder";
 const WIDEST = 624;   // what fits between the margins of a page, in CSS pixels
 
-const UNPICKED = "Not saved: bitsin may only save to its folder once you have picked it in Google’s window.";
+const UNPICKED = "Not saved: Google lets bitsin save to your folder only once you have picked it, the same one that bitsin watches. Try again, click it once and press Select.";
+
+const OPENED = "If you opened it with a double click, press “Folders” above the list to get back.";
 
 export class SaveError extends Error {}
 class DriveError extends Error { constructor(readonly status: number, readonly reason: string) { super(`Drive ${status} ${reason}`); } }
@@ -101,10 +103,12 @@ async function makeFolder(token: string): Promise<string> {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /**
- * Has the reader point at a folder that they made themselves: only so may this page put a file into it. Once is enough. With `folder`
- * Google's window shows that one alone. Gives the id of what was picked, or nothing.
+ * Has the reader confirm the folder that bitsin watches, if they made it themselves: only so may this page put a file into it. Google's
+ * window shows that folder alone, and once is enough. After a window that was closed without it the next one shows all folders, by `name` if
+ * there is one, in case Google didn't show it. Gives the id of what was picked, or nothing.
  */
-async function pick(token: string, folder = ""): Promise<string> {
+let closed = false;
+async function pick(token: string, folder: string, name: string): Promise<string> {
   const w = window as any;
   try {
     if (!w.gapi) await new Promise<void>((resolve, reject) => {
@@ -117,10 +121,10 @@ async function pick(token: string, folder = ""): Promise<string> {
   } catch { throw new SaveError("Google Drive could not be opened. Try again."); }
   const { picker } = w.google;
   const view = new picker.DocsView(picker.ViewId.FOLDERS).setIncludeFolders(true).setSelectFolderEnabled(true).setMimeTypes(FOLDER);
-  if (folder) view.setFileIds(folder);
+  if (!closed) view.setFileIds(folder); else if (name) view.setQuery(name);
   return new Promise((resolve) => {
     new picker.PickerBuilder().addView(view).setOAuthToken(token).setDeveloperKey(firebaseConfig.apiKey).setAppId(firebaseConfig.messagingSenderId)
-      .setTitle("Pick the folder that bitsin watches").setMaxItems(1)
+      .setTitle("Click your folder once, then press Select").setMaxItems(1)
       .setCallback((got: any) => {
         if (got.action === picker.Action.PICKED) resolve(got.docs?.[0]?.id || "");
         else if (got.action === picker.Action.CANCEL || got.action === picker.Action.ERROR) resolve("");
@@ -176,15 +180,8 @@ export async function save(token: string, { copy, title, url, tell }: { copy: ()
     tell("Making the PDF…");
     const name = title.replace(/[\\/\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150) || "article";
     const settings = await getSettings();
-    let folder = settings.driveFolderId;
-    if (!folder && settings.subscriptions === "site") {
-      // The one set up with the site is known to the server alone. Its owner has to pick it for Google anyway.
-      tell("Pick the folder that bitsin watches. Once is enough.");
-      folder = await pick(token);
-      if (!folder) throw new SaveError(UNPICKED);
-      await setDriveFolder(folder);
-    }
-    folder ||= await makeFolder(token);
+    // The folder that bitsin has already. Only a reader without one gets a new one.
+    const folder = settings.watched || settings.driveFolderId || await makeFolder(token);
     let pdf: Blob;
     try { pdf = await pdfOf(token, name, await forGoogle(copy(), title, copy().querySelectorAll("img").length > 15 ? 800 : 1200)); } catch (e) {
       // Google makes PDFs of up to 10 MB.
@@ -197,8 +194,9 @@ export async function save(token: string, { copy, title, url, tell }: { copy: ()
     let id: string;
     try { id = await put(token, about, pdf); } catch (e) {
       if (!(e instanceof DriveError) || !(e.status === 404 || e.reason === "insufficientFilePermissions" || e.reason === "insufficientParentPermissions")) throw e;
-      tell("Show Google which folder bitsin may save to. Once is enough.");
-      if (await pick(token, folder) !== folder) throw new SaveError(UNPICKED);
+      tell(`Show Google that bitsin may save to your folder: click it once, then press Select. ${OPENED}`);
+      closed = await pick(token, folder, settings.driveFolderName) !== folder;
+      if (closed) throw new SaveError(UNPICKED);
       tell("Saving it to Google Drive…");
       id = await put(token, about, pdf);
     }

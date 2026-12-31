@@ -11,6 +11,7 @@ const small = { fontSize: "0.65rem", marginBottom: "0.5rem" };
 const muted = "text-(--color-muted) dark:text-(--color-dark-muted)";
 const border = "border-(--color-border) dark:border-(--color-dark-border)";
 const field = { width: "100%", padding: "0.4rem 0.5rem", fontSize: "0.75rem", borderWidth: 1, borderStyle: "solid", borderRadius: "0.25rem", background: "transparent" };
+const sample = { ...field, fontSize: "0.65rem", overflowX: "auto" as const, maxWidth: "100%" };
 const button = { padding: "0.35rem 0.7rem", fontSize: "0.7rem", border: "1px solid currentColor", borderRadius: "0.25rem", cursor: "pointer" };
 const press = "hover:opacity-80 transition-opacity disabled:opacity-50";
 
@@ -102,7 +103,7 @@ export function SavingPages({ settings, onChange }: Props) {
         which opens nothing but that.
       </p>
       {key && (
-        <div style={{ display: "grid", gap: "0.375rem", marginBottom: "0.625rem", fontSize: "0.7rem" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "0.375rem", marginBottom: "0.625rem", fontSize: "0.7rem" }}>
           <div>This key is shown only now. Anybody who has it can add pages to your library.</div>
           <input readOnly value={key} aria-label="Your key for saving pages" onFocus={(e) => e.target.select()} style={field} className={`font-mono ${border}`} />
           <input readOnly value={SAVE_AT} aria-label="Address to save pages to" onFocus={(e) => e.target.select()} style={field} className={`font-mono ${border}`} />
@@ -111,6 +112,14 @@ export function SavingPages({ settings, onChange }: Props) {
             <button type="button" onClick={() => copy(SAVE_AT, "Address")} style={button} className={press}>Copy the address</button>
             <span role="status">{copied}</span>
           </div>
+          <details>
+            <summary className={muted} style={{ cursor: "pointer" }}>How onebrowser takes it</summary>
+            <p style={{ margin: "0.375rem 0" }}>These two lines go into its <code>.env</code> file:</p>
+            <pre style={sample} className={border}>{`BITSIN_URL=${SAVE_AT}\nBITSIN_KEY=${key}`}</pre>
+            <p style={{ margin: "0.375rem 0" }}>And this into its settings file, with the login you use at Tailscale, which is offered the button:</p>
+            <pre style={sample} className={border}>{"bitsin:\n  url: env:BITSIN_URL\n  secret: env:BITSIN_KEY\n  readers: [you@example.com]"}</pre>
+            <p style={{ marginTop: "0.375rem" }}>Everything that onebrowser saves then comes into this library, whoever presses the button.</p>
+          </details>
         </div>
       )}
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>

@@ -23,6 +23,7 @@ export function clean({ url, base, title, html }: Handed): Clean {
   doc.head.prepend(at);
 
   freeHeadings(doc);
+  dropPrintNote(doc);
   const full = doc.cloneNode(true) as Document;
   const found = new Readability(doc, { keepClasses: false }).parse();
   let body = new DOMParser().parseFromString(found?.content || "", "text/html");
@@ -69,6 +70,17 @@ function freeHeadings(doc: Document): void {
   for (const h of doc.querySelectorAll(HEADING)) {
     h.removeAttribute("class"); h.removeAttribute("id");
     for (let box = h.parentElement; box?.tagName === "DIV" && box.querySelectorAll(HEADING).length === 1 && !box.querySelector("p,img") && length(box) - length(h) < 20; box = h.parentElement) box.replaceWith(h);
+  }
+}
+
+/** Where a newspaper says in which printed edition an article stood, with links to buy it: a few labels that look like text. */
+function dropPrintNote(doc: Document): void {
+  for (const a of doc.querySelectorAll("a")) {
+    if (!/^order reprints$/i.test((a.textContent || "").trim())) continue;
+    const others = (e: Element) => [...e.querySelectorAll("p")].some((p) => length(p) >= 60 && !/in print|edition|order reprints/i.test(p.textContent || ""));
+    let note: Element = a;
+    while (note.parentElement && note.parentElement !== doc.body && length(note.parentElement) < 500 && !others(note.parentElement)) note = note.parentElement;
+    if (/in print|edition/i.test(note.textContent || "")) note.remove();
   }
 }
 

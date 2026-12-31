@@ -6,7 +6,7 @@ const { standIn, tone } = require("../stand-in");
 
 Object.assign(process.env, {
   OWNER_UID: "owner", OPENROUTER_SEAL: "a".repeat(64), BLOOMWINNOW_KEY: "bw_test", MODAL_SHARED_SECRET: "the site's own", MODAL_TRAIN_URL: "https://site--bitsin-train.modal.run",
-  VOICE_CALLBACK_SECRET: "report words",
+  VOICE_CALLBACK_SECRET: "report words", DRIVE_FOLDER_ID: "the-site-folder",
 });
 
 process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: "demo-bitsin", storageBucket: "demo-bitsin.appspot.com" });
@@ -122,4 +122,11 @@ test("a key to save pages with is shown once, and an archive is an Apps Script",
   await assert.rejects(call("updateSettings", "ann", { archive: { address: "https://evil.example/exec", secret: SECRET } }), /Apps Script/);
   await call("updateSettings", "ann", { archive: { address: `https://script.google.com/macros/s/${"A".repeat(40)}/exec`, secret: SECRET } });
   assert.equal((await call("getSettings", "ann", {})).archive, "own");
+});
+
+test("the folder set up with the site is told to its owner alone", async () => {
+  assert.equal((await call("getSettings", "owner", {})).watched, "the-site-folder");
+  assert.equal((await call("getSettings", "bob", {})).watched, "");
+  await db.doc("settings/bob").set({ driveFolderId: "bobs" }, { merge: true });
+  assert.equal((await call("getSettings", "bob", {})).watched, "bobs");
 });

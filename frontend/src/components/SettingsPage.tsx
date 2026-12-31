@@ -578,7 +578,14 @@ export default function SettingsPage({ user }: Props) {
         <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginTop: "0.375rem" }}>
           The browser’s voice starts at once, works offline and costs nothing, but may stop when a phone’s screen locks. Any other
           voice makes an audio file first.{" "}
-          {settings?.subscriptions ? "Prices are for 15,000 letters, about 2,500 words." : "Those need your bloomwinnow, see “Who answers”."}
+          {settings?.subscriptions ? "Prices are for 15,000 letters, about 2,500 words." : "Those need a bloomwinnow key of yours, see “Who answers”."}
+          {settings && settings.subscriptions !== "site" && (
+            <>
+              {" "}They are paid with a voice service’s key that you share with bloomwinnow through onebrowser. On{" "}
+              <a href="https://bloomwinnow.web.app" target="_blank" rel="noopener noreferrer" className="underline">bloomwinnow</a>’s keys page, set a
+              monthly limit under “Paid features” and tick “voices” for the key you use here.
+            </>
+          )}
         </div>
         {offerProblem && <div style={{ fontSize: "0.65rem", marginTop: "0.375rem", color: "#f87171" }}>The paid voices can’t be listed now: {offerProblem}</div>}
       </div>
@@ -588,7 +595,7 @@ export default function SettingsPage({ user }: Props) {
         <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">My Voices</span>
         <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginBottom: "0.75rem" }}>
           A voice made at Fish Audio is added by its id.{" "}
-          It is read through your bloomwinnow.{" "}
+          It is read through your bloomwinnow, like the paid voices above.{" "}
           {settings?.trains ? "A voice can also be trained here from recordings." : "With a voice server of your own, a voice can also be trained here from recordings."}
         </div>
 

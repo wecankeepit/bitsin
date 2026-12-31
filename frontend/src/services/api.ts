@@ -518,6 +518,8 @@ export interface UserSettingsResponse {
   /** The Drive folder that is watched for new PDFs, as its reader named it; empty for none. */
   driveFolderId: string;
   driveFolderName: string;
+  /** The folder that is watched, also when it is the one set up with the site; empty for none. */
+  watched: string;
   /** Why the folder couldn't be read the last time. */
   driveProblem: string;
   voiceSkins: Record<string, VoiceSkin>;

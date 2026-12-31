@@ -1,4 +1,5 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
+import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { ofTheHouse, requirePerson } from "./auth";
 import { keyWorks } from "./bloomwinnow";
@@ -7,8 +8,11 @@ import { forgetOwnKey, forgetSavingKey, looksLikeKey, newSavingKey, saveBrought,
 import { MODAL_SECRETS, serverFrom, serverOf } from "./selfHosted";
 import { isOwner, words } from "./who";
 
+/** The Drive folder set up with the site. It is watched for the site's owner until they name another. */
+const siteFolder = defineSecret("DRIVE_FOLDER_ID");
+
 export const getSettings = onCall(
-  { secrets: MODAL_SECRETS, timeoutSeconds: 10 },
+  { secrets: [...MODAL_SECRETS, siteFolder], timeoutSeconds: 10 },
   async (request) => {
     const uid = await requirePerson(request.auth);
     const [{ narrator, driveFolderId = "", driveFolderName = "", driveProblem = "", voiceSkins = {} }, house, kept, server] =
@@ -16,6 +20,7 @@ export const getSettings = onCall(
     // `subscriptions`: whose bloomwinnow answers when the box has no other account: the site's own key is the owner's alone.
     return {
       narrator, driveFolderId, driveFolderName, driveProblem, voiceSkins, house,
+      watched: driveFolderId || (isOwner(uid) ? siteFolder.value().trim() : ""),
       subscriptions: isOwner(uid) ? "site" : kept.bloomwinnow ? "own" : "",
       // The voice server, the key onebrowser saves with and the Drive archive: the site's, their own, or none.
       server: kept.server ? "own" : server ? "site" : "",
