@@ -101,8 +101,35 @@ def test_only_the_owner_is_answered_by_bloomwinnow(there):
     path, auth, ask = there.seen[0]
     assert (path, auth, ask["need"]) == ("/ask", "Bearer bw_test", {"out": "text", "level": 1})
     assert "spend" not in ask
-    with pytest.raises(ai.https_fn.HttpsError, match="Sign in to OpenRouter"):
-        ai.who_asks("someone")
+
+
+@pytest.fixture
+def saved(monkeypatch):
+    """What keys/{uid} holds."""
+    keys = {}
+    doc = lambda uid: SimpleNamespace(get=lambda: SimpleNamespace(to_dict=lambda: keys.get(uid)))
+    monkeypatch.setattr(ai.firestore, "client", lambda: SimpleNamespace(
+        collection=lambda name: SimpleNamespace(document=doc)))
+    return keys
+
+
+def test_anybody_else_is_answered_with_their_own_key(there, saved):
+    seal = "console.log(require('./lib/ownKey.js').sealOwnKey('someone','bw_theirs',process.argv[1]))"
+    saved["someone"] = saved["another"] = {"bloomwinnow": subprocess.run(
+        ["node", "-e", seal, SEAL], cwd=HERE.parent.parent / "functions", capture_output=True, text=True, check=True).stdout.strip()}
+    assert ai.ask(ai.who_asks("someone"), "Hello") == "Answered."
+    assert there.seen[0][1] == "Bearer bw_theirs"
+    assert ai.who_asks("another").on == "none"  # sealed for one person, useless for the next
+
+
+def test_without_ai_a_pdf_is_still_read(there, saved):
+    who = ai.who_asks("someone")
+    assert who.on == "none"
+    with pytest.raises(ai.NoAnswer, match="AI account of yours"):
+        ai.ask(who, "Hello")
+    assert main._named(PDF, "Some paper.pdf")
+    assert main._drudge_headline(who, "A title") == ""
+    assert there.seen == []
 
 
 def test_pictures_are_lent_and_taken_back(there):

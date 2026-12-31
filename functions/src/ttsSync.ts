@@ -1,12 +1,12 @@
 /**
  * When each word of a narration is heard, for highlighting it in the text.
  *
- * The text is known, so nothing has to be recognized: the owner's own `bitsin-align` endpoint at Modal (torchaudio MMS_FA) finds
+ * The text is known, so nothing has to be recognized: the `bitsin-align` endpoint of their server at Modal (torchaudio MMS_FA) finds
  * where each word of it lies in the audio. It places every word at 0.94-0.99 median confidence on this corpus.
  */
 import * as admin from "firebase-admin";
 import { signedReadUrl } from "./files";
-import { aligner } from "./selfHosted";
+import { alignOn, type Server } from "./selfHosted";
 
 /** A piece of the text and where its audio lies, so that a slip in one piece can't spread to the next. */
 export interface AudioSpan {
@@ -32,6 +32,7 @@ interface Word { word: string; start: number; end: number; charStart: number; ch
  * Without spans, as for older audio, the endpoint finds its own windows.
  */
 export async function generateWordTimestamps(
+  server: Server,
   articleId: string,
   level: string,
   audioPath: string,
@@ -39,25 +40,19 @@ export async function generateWordTimestamps(
   voiceSuffix = "",
   spans?: AudioSpan[],
 ): Promise<SyncQuality> {
-  const at = aligner();
-  if (!at) throw new Error("The word timing endpoint is not set up.");
-  const res = await fetch(at.url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      secret: at.secret,
-      audio_url: await signedReadUrl(audioPath, 60),
-      text,
-      spans: spans?.map((s) => ({ char_start: s.charStart, char_end: s.charEnd, t_start: s.tStart, t_end: s.tEnd })),
-    }),
-  });
-  if (!res.ok) throw new Error(`align endpoint ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const { words, stats } = (await res.json()) as { words: Word[]; stats: { audioSec?: number } };
+  const { words, stats } = (await alignOn(server, {
+    audio_url: await signedReadUrl(audioPath, 60),
+    text,
+    spans: spans?.map((s) => ({ char_start: s.charStart, char_end: s.charEnd, t_start: s.tStart, t_end: s.tEnd })),
+  })) as { words: Word[]; stats: { audioSec?: number } };
   if (!words?.length) throw new Error("The word timing endpoint found no words.");
 
   const source = spans?.length ? "forced-align-spans" : "forced-align-window";
   await admin.firestore().doc(`articles/${articleId}/ttsSync/${level}${voiceSuffix}`).set({
-    wordTimestamps: words,
+    // Only what belongs there, whatever the server sent.
+    wordTimestamps: words.map(({ word, start, end, charStart, charEnd, score }) => ({
+      word: String(word), start: Number(start), end: Number(end), charStart: Number(charStart), charEnd: Number(charEnd), ...(typeof score === "number" ? { score } : {}),
+    })),
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
     wordCount: words.length,
     source,

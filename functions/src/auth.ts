@@ -2,34 +2,30 @@ import { HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
 
 /**
- * Verifies the caller is authenticated AND present in the Firestore
- * `allowedUsers` collection. Returns the caller's UID on success.
+ * Who may use bitsin: anybody whose email address is confirmed, as every Google account's is. Everybody gets the same bitsin, each
+ * with a library of their own; what needs an AI or another service runs on their own accounts (who.ts).
  *
- * Setup: create a document at `allowedUsers/{your-uid}` in the Firebase
- * Console (the document can be empty — only its existence is checked).
+ * `allowedUsers/{uid}` marks the people of the house, whose computing isn't counted (meter.ts) and who use the site's Modal server
+ * unless they bring one of their own (selfHosted.ts).
  */
-export async function requireAllowedUser(
-  auth: { uid: string } | undefined,
-): Promise<string> {
-  if (!auth) {
-    throw new HttpsError("unauthenticated", "Authentication required.");
+export type Caller = { uid: string; token?: { email_verified?: boolean } } | undefined;
+
+export const ofTheHouse = async (uid: string): Promise<boolean> =>
+  (await admin.firestore().collection("allowedUsers").doc(uid).get()).exists;
+
+const CLOSED = "bitsin isn't taking new articles or questions right now. Your library is still here.";
+
+export async function requirePerson(auth: Caller): Promise<string> {
+  if (!auth) throw new HttpsError("unauthenticated", "Sign in first.");
+  if (await ofTheHouse(auth.uid)) return auth.uid;
+  if (!auth.token?.email_verified) {
+    throw new HttpsError("permission-denied", "This account's email address isn't confirmed. Sign in with Google instead.");
   }
-  const snap = await admin
-    .firestore()
-    .collection("allowedUsers")
-    .doc(auth.uid)
-    .get();
-  if (!snap.exists) {
-    throw new HttpsError("permission-denied", "Unauthorized user.");
-  }
+  if ((await admin.firestore().doc("config/visitors").get()).data()?.closed === true) throw new HttpsError("unavailable", CLOSED);
   return auth.uid;
 }
 
-/**
- * Every article belongs to one person. Being on the allowlist opens bitsin, not
- * anybody else's library, so each callable that names an article checks this too
- * (firestore.rules says the same for direct reads and writes).
- */
+/** Every article belongs to one person, so each callable that names one checks this too (firestore.rules says the same). */
 export function requireOwnArticle(
   uid: string,
   article: { userId?: unknown } | undefined,

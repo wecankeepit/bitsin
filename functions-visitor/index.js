@@ -1,12 +1,12 @@
 /**
- * The server part for everybody who isn't on the allowlist: their own library and
- * their questions about it (`reader`), and the prompt box at the foot of every page
+ * What works without an AI account: adding and deleting articles, and questions
+ * about them on free AI (`reader`), and the prompt box at the foot of every page
  * (`wikiware`, shared with the sibling sites; what is this site's own is in
  * wikiware.settings.js).
  *
  * It is a functions codebase of its own on purpose. None of the owner's provider
- * keys is named here, so no request from a visitor can reach one. What a visitor
- * asks runs on free models or on an AI account of their own.
+ * keys is named here, so nothing asked here can reach one. It runs on free models
+ * or on an AI account of whoever asks.
  *
  *   firebase deploy --only functions:visitor
  */

@@ -1,16 +1,19 @@
 /**
- * Asking bloomwinnow (its docs/run-contract.md §15.22). Text and pictures run on the owner's subscriptions and never cost money.
- * Speech is a paid model he picked himself: the ask then names it, says that it may be paid, and says how much at most.
+ * Asking bloomwinnow (its docs/run-contract.md §15.22). Text and pictures run on the asker's own subscriptions and never cost money.
+ * Speech is a paid model they picked themselves: the ask then names it, says that it may be paid, and says how much at most.
  */
 import { randomUUID } from "crypto";
+import { HttpsError } from "firebase-functions/v2/https";
 
 const API = () => process.env.BLOOMWINNOW_API || "https://bloomwinnow.web.app/v1";
 const WAIT_S = 45; // the longest it holds a request
 
 type Reply = Record<string, any>;
 
-/** An ask that ended without an answer, in words for the reader. */
-export class NoAnswer extends Error {}
+/** An ask that ended without an answer, in words for the reader: a page is told nothing but an HttpsError's. */
+export class NoAnswer extends HttpsError {
+  constructor(words: string) { super("unavailable", words); }
+}
 
 const later = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -104,10 +107,23 @@ export interface Voice {
   why?: string;
 }
 
+/** One question whose answer the page waits for. */
+async function quick(key: string, path: string): Promise<{ status: number; got: Reply }> {
+  const reply = await call(key, path, undefined, 20_000).catch(() => null);
+  if (!reply || reply.status >= 500) throw new NoAnswer("bloomwinnow can't be reached now. Try again later.");
+  return reply;
+}
+
 /** The voices bloomwinnow can read with, and what each costs. */
 export async function listVoices(key: string): Promise<Voice[]> {
-  const { status, got } = await call(key, "/voices", undefined, 20_000);
+  const { status, got } = await quick(key, "/voices");
   return status === 200 && Array.isArray(got.voices) ? got.voices : [];
+}
+
+/** Whether bloomwinnow knows a key. Reading its list of voices runs nothing and costs nothing. */
+export async function keyWorks(key: string): Promise<boolean> {
+  const { status } = await quick(key, "/voices");
+  return status !== 401 && status !== 403;
 }
 
 /** `requestId` names one reading of one piece of text: the same one never pays twice, and brings back what was made. */

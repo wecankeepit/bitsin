@@ -1,4 +1,5 @@
 import * as admin from "firebase-admin";
+import { HttpsError } from "firebase-functions/v2/https";
 import { askPicture, askText } from "./bloomwinnow";
 import type { Who } from "./who";
 
@@ -33,6 +34,9 @@ export interface UserSettings {
   /** The voice picked for full narration, "voice:{id}" or "model:{id}". Empty: the quick voice, which costs nothing extra. */
   narrator: string;
   driveFolderId?: string;
+  driveFolderName?: string;
+  /** Why the folder could not be read the last time; written by functions-python/main.py. */
+  driveProblem?: string;
   voiceSkins?: Record<string, VoiceSkin>;
 }
 
@@ -41,6 +45,8 @@ export async function getUserSettings(uid: string): Promise<UserSettings> {
   return {
     narrator: typeof raw.narrator === "string" ? raw.narrator : "",
     driveFolderId: raw.driveFolderId || undefined,
+    driveFolderName: raw.driveFolderName || undefined,
+    driveProblem: raw.driveProblem || undefined,
     voiceSkins: raw.voiceSkins || undefined,
   };
 }
@@ -82,7 +88,7 @@ async function openRouter(key: string, body: Record<string, unknown>): Promise<R
   });
   const data: Record<string, any> = await resp.json().catch(() => ({}));
   const error = data.error || data.choices?.[0]?.error;
-  if (!resp.ok || error) throw new Error(`OpenRouter ${resp.status}: ${String(error?.message || "").slice(0, 300)}`);
+  if (!resp.ok || error) throw new HttpsError("unavailable", `OpenRouter did not answer this (${resp.status}): ${String(error?.message || "").slice(0, 300)}`);
   return data.choices?.[0]?.message || {};
 }
 
@@ -105,6 +111,6 @@ export async function imageGeneration(who: Who, prompt: string): Promise<{ data:
     modalities: ["image", "text"],
   });
   const [, mime, data] = /^data:([^;]+);base64,(.+)$/s.exec(images?.[0]?.image_url?.url || "") || [];
-  if (!data) throw new Error("No picture in OpenRouter's answer");
+  if (!data) throw new HttpsError("unavailable", "OpenRouter answered without a picture. Try again.");
   return { data: Buffer.from(data, "base64"), mime };
 }

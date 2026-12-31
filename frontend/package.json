@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "story": "node ../functions-visitor/wikiware/story.js ../annotations.json story.parts.json public/story.json",
+    "build": "npm run story && tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@mozilla/readability": "^0.6.0",
     "dompurify": "^3.5.2",
     "firebase": "^11.0.0",
     "marked": "^15.0.0",

@@ -1,11 +1,12 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
-import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { requirePerson, requireOwnArticle } from "./auth";
 import { chatCompletion } from "./openrouter";
 import { assembleEars } from "./cleanr/ears";
 import { callAssemble } from "./cleanr/assembleClient";
 import { buildSpokenPrompt, type SpokenFn } from "./cleanr/spoken";
 import { signedReadUrl } from "./files";
+import { metered } from "./meter";
 import { AI_SECRETS, whoAsks, type Who } from "./who";
 
 /** Symbol-only spoken rewrite for residual notation (drift-verified by the
@@ -43,7 +44,7 @@ export interface EnsureEarsResult {
  */
 export async function ensureEars(
   uid: string,
-  asks: () => Who,
+  asks: () => Promise<Who>,
   articleId: string,
   force = false,
 ): Promise<EnsureEarsResult> {
@@ -61,7 +62,7 @@ export async function ensureEars(
     return { built: false, reason: "unavailable" };
   }
 
-  const who = asks();
+  const who = await asks();
   const driveFileName = article.driveFileName as string | undefined;
   if (!driveFileName) {
     await ref.update({ earsStatus: "unavailable" });
@@ -120,12 +121,11 @@ export async function ensureEars(
 export const generateEars = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 1800, memory: "1GiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
     const { articleId, force } = request.data as { articleId: string; force?: boolean };
     if (!articleId) {
       throw new HttpsError("invalid-argument", "articleId is required.");
     }
-    const result = await ensureEars(uid, () => whoAsks(uid, request.data), articleId, !!force);
-    return result;
+    return metered(uid, () => ensureEars(uid, () => whoAsks(uid, request.data), articleId, !!force));
   },
 );

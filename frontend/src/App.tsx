@@ -1,22 +1,19 @@
 import { useState, useEffect } from "react";
 import { Routes, Route, Navigate, useLocation, useMatch, Link } from "react-router-dom";
 import { onAuthStateChanged, signInWithCustomToken, getRedirectResult, type User } from "firebase/auth";
-import { doc, getDoc } from "firebase/firestore";
 import { useRegisterSW } from "virtual:pwa-register/react";
-import { auth, db } from "./firebase";
+import { auth } from "./firebase";
 import { useOnline } from "./hooks/useOnline";
 import { useFocusMode, setFocusMode } from "./hooks/useFocusMode";
 import LoginPage from "./components/LoginPage";
 import ArticleList from "./components/ArticleList";
 import ArticlePage from "./components/ArticlePage";
 import DrudgePage from "./components/DrudgePage";
+import SavePage, { GetBookmark } from "./components/SavePage";
 import SettingsPage from "./components/SettingsPage";
 import ShareControl from "./components/ShareControl";
 import { showBox } from "./box";
-import Library from "./visitor/Library";
-import Reader from "./visitor/Reader";
-import Account from "./visitor/Account";
-import { asArticles, signOutHere } from "./visitor/api";
+import { signOutHere } from "./services/api";
 
 const FRONTPAGES = [
   { path: "/", label: "list" },
@@ -26,8 +23,8 @@ const FRONTPAGES = [
 function Nav() {
   const { pathname } = useLocation();
   return (
-    <nav style={{ display: "flex", alignItems: "baseline", gap: "0.625rem", overflow: "auto", whiteSpace: "nowrap" }}>
-      <Link to="/" className="font-sans font-bold" style={{ fontSize: "1rem", letterSpacing: "-0.025em", textDecoration: "none" }}>
+    <nav style={{ display: "flex", alignItems: "baseline", gap: "1.625rem", overflow: "auto", whiteSpace: "nowrap" }}>
+      <Link to="/" data-story="site" className="font-sans font-bold" style={{ fontSize: "1rem", letterSpacing: "-0.025em", textDecoration: "none" }}>
         bitsin
       </Link>
       {FRONTPAGES.filter((f) => f.path !== "/").map((fp) => {
@@ -36,6 +33,7 @@ function Nav() {
           <Link
             key={fp.path}
             to={fp.path}
+            data-story="front-pages"
             className={`font-sans transition-colors ${active ? "text-(--color-ink) dark:text-(--color-dark-ink)" : "text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)"}`}
             style={{ fontSize: "0.8rem", textDecoration: "none" }}
           >
@@ -47,14 +45,10 @@ function Nav() {
   );
 }
 
-/** localStorage mirror of the allowedUsers check, so the gate survives offline. */
-const authMirrorKey = (uid: string) => `bitsin:authorized:${uid}`;
-
 export default function App() {
   const online = useOnline();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const [authorized, setAuthorized] = useState<boolean | null>(null);
   const [dark, setDark] = useState(() => {
     if (typeof window !== "undefined") {
       return window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -78,29 +72,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    return onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      if (u) {
-        try {
-          const snap = await getDoc(doc(db, "allowedUsers", u.uid));
-          setAuthorized(snap.exists());
-          localStorage.setItem(authMirrorKey(u.uid), snap.exists() ? "1" : "0");
-        } catch (err) {
-          // Offline, or the doc fell out of the Firestore cache. Without this
-          // fallback `authorized` stays null and the app hangs on the splash
-          // forever — the single most likely way the airplane test fails.
-          console.warn("allowedUsers read failed; using local mirror:", err);
-          setAuthorized(localStorage.getItem(authMirrorKey(u.uid)) === "1");
-        }
-      } else {
-        setAuthorized(null);
-      }
-      setLoading(false);
-    });
+    return onAuthStateChanged(auth, (u) => { setUser(u); setLoading(false); });
   }, []);
 
   const articleMatch = useMatch("/article/:id");
-  const isOwner = !!user && authorized === true;
+  const saving = useMatch("/save"), bookmarking = useMatch("/bookmark");
   const focusPref = useFocusMode();
   const focus = focusPref && !!articleMatch;
 
@@ -138,6 +114,7 @@ export default function App() {
 
   const focusBtn = articleMatch ? (
     <button
+      data-story="focus"
       onClick={() => setFocusMode(true)}
       className="text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-colors"
       style={{ display: "flex", alignItems: "center" }}
@@ -166,9 +143,10 @@ export default function App() {
 
   const darkBtn = (
     <button
+      data-story="top-bar"
       onClick={() => setDark(!dark)}
       className="text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-colors"
-      style={{ fontSize: "0.75rem" }}
+      style={{ fontSize: "0.75rem", marginRight: "0.75rem" }}
     >
       {dark ? "Light" : "Dark"}
     </button>
@@ -223,7 +201,16 @@ export default function App() {
     </span>
   ) : null;
 
-  if (loading || (user && authorized === null)) {
+  // For everybody: a page can be cleaned and printed without an account, and saving it signs in.
+  if (saving || bookmarking) {
+    return (
+      <div className="screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
+        {saving ? <SavePage user={user} /> : <GetBookmark />}
+      </div>
+    );
+  }
+
+  if (loading) {
     return (
       <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
         <div className="animate-pulse text-(--color-muted) dark:text-(--color-dark-muted) text-lg font-sans">
@@ -241,7 +228,7 @@ export default function App() {
       <div className="screen bg-(--color-paper) dark:bg-(--color-dark-paper) text-(--color-ink) dark:text-(--color-dark-ink)">
         <header data-public className="sticky top-0 z-40 backdrop-blur-md bg-(--color-paper)/80 dark:bg-(--color-dark-paper)/80 border-b border-(--color-border) dark:border-(--color-dark-border)" style={focus ? { display: "none" } : undefined}>
           <div style={{ maxWidth: "56rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", height: "2.75rem", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span className="font-sans font-bold" style={{ fontSize: "1rem", letterSpacing: "-0.025em" }}>bitsin</span>
+            <span data-story="site" className="font-sans font-bold" style={{ fontSize: "1rem", letterSpacing: "-0.025em" }}>bitsin</span>
             <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
               {updateBadge}
               {offlineBadge}
@@ -263,7 +250,7 @@ export default function App() {
   }
 
   // Anyone can make up an email address, so a library needs a confirmed one, as every Google account has.
-  if (!isOwner && !user.emailVerified) {
+  if (!user.emailVerified) {
     return (
       <div className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
         <div className="text-center max-w-sm px-6" data-public>
@@ -290,7 +277,7 @@ export default function App() {
           <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
             {updateBadge}
             {offlineBadge}
-            {isOwner && <ShareControl />}
+            <ShareControl />
             {focusBtn}
             {textSizeBtn}
             {darkBtn}
@@ -298,8 +285,8 @@ export default function App() {
               to="/settings"
               className="text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-colors"
               style={{ fontSize: "0.85rem", display: "flex", alignItems: "center" }}
-              title={isOwner ? "Settings" : "Your account"}
-              aria-label={isOwner ? "Settings" : "Your account"}
+              title="Settings"
+              aria-label="Settings"
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="12" cy="12" r="3" />
@@ -310,15 +297,6 @@ export default function App() {
         </div>
       </header>
 
-      {!isOwner ? (
-        <Routes>
-          <Route path="/" element={<Library />} />
-          <Route path="/drudge" element={<div data-private><DrudgePage load={asArticles} /></div>} />
-          <Route path="/article/:id" element={<Reader />} />
-          <Route path="/settings" element={<Account user={user} />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      ) : (
       <Routes>
         <Route path="/" element={<ArticleList />} />
         <Route path="/drudge" element={<DrudgePage />} />
@@ -326,7 +304,6 @@ export default function App() {
         <Route path="/settings" element={<SettingsPage user={user} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-      )}
     </div>
   );
 }

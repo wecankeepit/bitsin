@@ -13,10 +13,14 @@ import {
   Timestamp,
   type QuerySnapshot,
   serverTimestamp,
+  terminate,
+  clearIndexedDbPersistence,
 } from "firebase/firestore";
+import { signOut } from "firebase/auth";
 import { ref as storageRef, uploadBytes } from "firebase/storage";
 import { functions, db, auth, storage } from "../firebase";
-import { own } from "../box";
+import { own, SERVER } from "../box";
+import { clearAllCaches } from "./cache";
 import type { Article, SummaryLevel, ChatMessage, TtsFileMeta } from "../types";
 
 function tsToDate(val: unknown): Date | undefined {
@@ -50,6 +54,7 @@ function parseTtsFiles(
 function toArticle(id: string, data: Record<string, unknown>): Article {
   return {
     id,
+    userId: (data.userId as string) || undefined,
     title: (data.title as string) || "Untitled",
     drudgeTitle: (data.drudgeTitle as string) || undefined,
     sourceUrl: (data.sourceUrl as string) || "",
@@ -89,6 +94,7 @@ function toArticle(id: string, data: Record<string, unknown>): Article {
     activeFullVoice: (data.activeFullVoice as string) || undefined,
     status: (data.status as Article["status"]) || undefined,
     ingestError: (data.ingestError as string) || undefined,
+    unlabelled: data.unlabelled === true || undefined,
     eyesSource: data.eyesSource === "html" ? "html" : undefined,
   };
 }
@@ -137,12 +143,14 @@ export async function fetchArticle(articleId: string): Promise<Article | null> {
   }
   const settled = getDoc(ref).then(
     (snap) => ({ ok: true as const, snap }),
-    () => ({ ok: false as const }),
+    (err) => ({ ok: false as const, err }),
   );
   const raced = await Promise.race([
     settled,
     new Promise<null>((res) => setTimeout(() => res(null), 6000)),
   ]);
+  // Somebody else's, and not shared (any more).
+  if (raced && !raced.ok && raced.err?.code === "permission-denied") throw raced.err;
   if (raced?.ok) {
     return raced.snap.exists() ? toArticle(raced.snap.id, raced.snap.data()) : null;
   }
@@ -209,30 +217,115 @@ export async function clearLastRead(articleId: string): Promise<void> {
 /** The functions give an answer nine minutes at most. */
 const ANSWER = 570_000;
 
+/** Whether OpenRouter was signed in to in the box at the foot of the page. */
+const hasPass = () => own().on && !own().plans;
+
 /**
- * Calls a function that asks an AI. The answer comes from the owner's own subscriptions unless OpenRouter was signed in to in the
- * box at the foot of the page: then a pass for that account, good for five minutes, goes with the call.
+ * Calls a function that asks an AI. The answer comes from the reader's own subscriptions, through a bloomwinnow of theirs, unless
+ * OpenRouter was signed in to: then a pass for that account, good for five minutes, goes with the call.
  */
 async function asking<T>(name: string, data: Record<string, unknown>, timeout = ANSWER): Promise<T> {
-  const account = own();
-  const pass = account.on && !account.plans ? await account.pass() : undefined;
+  const pass = hasPass() ? await own().pass() : undefined;
   return (await httpsCallable<Record<string, unknown>, T>(functions, name, { timeout })(pass ? { ...data, pass } : data)).data;
 }
 
-export async function summarize(articleId: string, level: SummaryLevel): Promise<string> {
-  return (await asking<{ text: string }>("summarize", { articleId, level })).text;
+/**
+ * Whether the functions can answer: with OpenRouter or a bloomwinnow of the reader's own. Everybody else asks `reader` below, on free
+ * AI or in onebrowser's window, and gets the same things written, kept in the same place.
+ */
+export async function hasOwnAi(): Promise<boolean> {
+  return hasPass() || (!own().on && !!(await getSettings().catch(() => null))?.subscriptions);
 }
 
-export async function extrapolate(articleId: string, direction: "before" | "after"): Promise<string> {
-  return (await asking<{ text: string }>("extrapolate", { articleId, direction })).text;
+/** Said where a thing needs an AI account of the reader's own: free AI can't draw, or takes too little text. */
+export const NEEDS_OWN_AI = "This needs an AI account of your own. Connect one in Settings, under “Who answers”.";
+
+export class ReaderError extends Error {}
+
+async function post<T>(body: Record<string, unknown>): Promise<T> {
+  const token = await auth.currentUser!.getIdToken();
+  let res: Response;
+  try {
+    res = await fetch(`${SERVER}/reader`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  } catch { throw new ReaderError(navigator.onLine ? "bitsin could not be reached. Try again." : "You are offline, and this needs a connection."); }
+  const got = await res.json().catch(() => ({}));
+  if (got.account === "signin") own().lost();
+  if (!res.ok) throw new ReaderError(got.error || "That did not work. Try again.");
+  return got as T;
 }
 
-export async function chatWithArticle(
-  articleId: string,
-  messages: ChatMessage[],
-  currentText: string,
-): Promise<string> {
-  return (await asking<{ response: string }>("chatWithArticle", { articleId, messages, currentText })).response;
+/** A question to free AI, or to what the box holds. */
+async function ask<T extends object>(body: Record<string, unknown>): Promise<T> {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  try {
+    const got = await own().through((more) => post<T & { cost?: number | null }>({ ...body, zone, ...more }));
+    if (own().on) own().spent(got.cost);
+    return got;
+  } catch (e) {
+    if (e instanceof ReaderError) throw e;
+    const { say, message } = e as { say?: unknown; message?: string };
+    throw new ReaderError(typeof say === "string" ? say : message || "That did not work. Try again.");
+  }
+}
+
+export async function summarize(id: string, level: SummaryLevel): Promise<string> {
+  return (await hasOwnAi() ? await asking<{ text: string }>("summarize", { articleId: id, level }) : await ask<{ text: string }>({ do: "shorten", id, level })).text;
+}
+
+export async function extrapolate(id: string, direction: "before" | "after"): Promise<string> {
+  return (await hasOwnAi() ? await asking<{ text: string }>("extrapolate", { articleId: id, direction }) : await ask<{ text: string }>({ do: "extend", id, direction })).text;
+}
+
+export async function chatWithArticle(id: string, messages: ChatMessage[], currentText: string, level: SummaryLevel): Promise<string> {
+  if (await hasOwnAi()) return (await asking<{ response: string }>("chatWithArticle", { articleId: id, messages, currentText })).response;
+  return (await ask<{ text: string }>({ do: "chat", id, level, messages })).text;
+}
+
+/** A title, a headline and tags, for an article that was added without any AI. */
+export async function labelArticle(id: string): Promise<Pick<Article, "title" | "drudgeTitle" | "tags">> {
+  if (await hasOwnAi()) return asking("labelArticle", { articleId: id });
+  const { title, headline, tags } = await ask<{ title: string; headline: string; tags: string[] }>({ do: "label", id });
+  return { title, drudgeTitle: headline, tags };
+}
+
+// --- Adding by hand, and taking out ---
+
+const MOST_PDF = 20 * 1024 * 1024;
+
+/** What was added, and whether it is a PDF that still has to be read: `reprocessArticle` does that. */
+interface Added { id: string; unread: boolean }
+export const addLink = (url: string) => post<Added>({ do: "add", kind: "link", url });
+export const addText = (text: string) => post<Added>({ do: "add", kind: "text", text });
+export async function addPdf(file: File): Promise<Added> {
+  if (file.size > MOST_PDF) throw new ReaderError("That PDF is over 20 MB, which is the most.");
+  const pdf = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).replace(/^[^,]*,/, ""));
+    reader.onerror = () => reject(new ReaderError("That file could not be opened."));
+    reader.readAsDataURL(file);
+  });
+  return post<Added>({ do: "add", kind: "pdf", pdf, name: file.name });
+}
+/** A picture on a page that is being saved, whose site doesn't hand it to other sites' pages. */
+export async function fetchPicture(url: string): Promise<Blob> {
+  const { type, data } = await post<{ type: string; data: string }>({ do: "picture", url });
+  return new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type });
+}
+export const removeArticle = (id: string) => post<object>({ do: "remove", id });
+
+/** Signs out and takes what this browser kept of the library with it: the next person here may be somebody else. */
+export async function signOutHere(): Promise<void> {
+  await signOut(auth);
+  try { localStorage.removeItem(SETTINGS_MIRROR_KEY); sessionStorage.clear(); } catch { /* storage unavailable */ }
+  await clearAllCaches().catch(() => {});
+  try { await terminate(db); await clearIndexedDbPersistence(db); } catch { /* another tab still has it open */ }
+  window.location.assign("/");
+}
+
+/** Deletes the library and the account. */
+export async function leaveBitsin(): Promise<void> {
+  await post<object>({ do: "leave" });
+  await signOutHere();
 }
 
 export async function generateTts(
@@ -299,16 +392,6 @@ export function resolveTtsPosition(
     if (best) return best.pos || 0;
   }
   return article.ttsLastPosition?.[level] || 0;
-}
-
-export async function correctTtsDuration(
-  articleId: string,
-  ttsFileKey: string,
-  realDuration: number,
-): Promise<void> {
-  await updateDoc(doc(db, "articles", articleId), {
-    [`ttsFiles.${ttsFileKey}.durationSec`]: realDuration,
-  });
 }
 
 export interface SyncResult {
@@ -432,8 +515,23 @@ export type FinetuneBaseModel = "dots_tts" | "chatterbox";
 export interface UserSettingsResponse {
   /** The voice picked to read aloud, "voice:{id}" or "model:{id}"; empty for the browser's own. */
   narrator: string;
+  /** The Drive folder that is watched for new PDFs, as its reader named it; empty for none. */
   driveFolderId: string;
+  driveFolderName: string;
+  /** Why the folder couldn't be read the last time. */
+  driveProblem: string;
   voiceSkins: Record<string, VoiceSkin>;
+  /** Whether this account runs the site. */
+  house: boolean;
+  /** The voice server, the key pages are saved with and the Drive archive: the site's, the reader's own, or none. */
+  server: "site" | "own" | "";
+  saving: "site" | "own" | "";
+  archive: "site" | "own" | "";
+  /** Whether the voice server matches words to audio, and whether it trains voices. */
+  timings: boolean;
+  trains: boolean;
+  /** Whose bloomwinnow answers: the site's own (its owner's alone), one of the reader's, or none. */
+  subscriptions: "site" | "own" | "";
 }
 
 /** A voice Bloomwinnow offers. */
@@ -460,21 +558,30 @@ const SETTINGS_MIRROR_KEY = "bitsin:settings";
  * callable can't be reached.
  */
 export async function getSettings(): Promise<UserSettingsResponse> {
-  const fn = httpsCallable<Record<string, never>, UserSettingsResponse>(
-    functions, "getSettings",
-  );
+  const uid = auth.currentUser?.uid;
+  if (settled?.uid !== uid) settled = { uid, settings: askSettings(uid) };
+  const mine = settled!;
+  mine.settings.catch(() => { if (settled === mine) settled = null; });
+  return mine.settings;
+}
+
+/** Asked once a visit, and again after a change. */
+let settled: { uid?: string; settings: Promise<UserSettingsResponse> } | null = null;
+
+async function askSettings(uid?: string): Promise<UserSettingsResponse> {
   try {
-    const data = (await fn({})).data;
+    const { data } = await httpsCallable<Record<string, never>, UserSettingsResponse>(functions, "getSettings")({});
     try {
-      localStorage.setItem(SETTINGS_MIRROR_KEY, JSON.stringify(data));
+      localStorage.setItem(SETTINGS_MIRROR_KEY, JSON.stringify({ ...data, uid }));
     } catch {
       // Private mode / quota — the app still works, it just won't survive offline.
     }
     return data;
   } catch (err) {
     try {
-      const cached = localStorage.getItem(SETTINGS_MIRROR_KEY);
-      if (cached) return { ...JSON.parse(cached), narrator: JSON.parse(cached).narrator || "" } as UserSettingsResponse;
+      const cached = JSON.parse(localStorage.getItem(SETTINGS_MIRROR_KEY) || "null");
+      // One from before settings were kept by person has no uid.
+      if (cached && (cached.uid === uid || !cached.uid)) return { ...cached, narrator: cached.narrator || "" };
     } catch {
       // Fall through to the original error — a corrupt mirror is not a reason
       // to report something other than what actually failed.
@@ -484,10 +591,26 @@ export async function getSettings(): Promise<UserSettingsResponse> {
 }
 
 export async function updateUserSettings(
-  data: { driveFolderId?: string; narrator?: string },
-): Promise<void> {
-  const fn = httpsCallable(functions, "updateSettings");
-  await fn(data);
+  data: {
+    narrator?: string; bloomwinnowKey?: string; voiceName?: { id: string; name: string };
+    server?: { addresses: string; secret: string } | null; archive?: { address: string; secret: string } | null;
+    /** "new" makes a key, which comes back this once; "" deletes it. */
+    saving?: "new" | "";
+  },
+): Promise<{ ok: boolean; key?: string }> {
+  const { data: got } = await httpsCallable<typeof data, { ok: boolean; key?: string }>(functions, "updateSettings")(data);
+  settled = null;
+  return got;
+}
+
+/** A Drive folder is shared with this address, bitsin's own (DRIVE_ACCOUNT in functions-python/main.py). */
+export const DRIVE_ACCOUNT = `${import.meta.env.VITE_FIREBASE_PROJECT_ID}@appspot.gserviceaccount.com`;
+
+/** Has a Drive folder watched, given by the address of its page; empty for none. Throws, in words, when it can't be. */
+export async function setDriveFolder(folder: string): Promise<{ folderId: string; name: string; found: number }> {
+  const { data } = await httpsCallable<{ folder: string }, { folderId: string; name: string; found: number }>(functions, "set_drive_folder", { timeout: 60_000 })({ folder });
+  settled = null;
+  return data;
 }
 
 export interface WordTimestamp {
@@ -558,11 +681,6 @@ export async function deleteTtsSync(
 
 // --- Custom voice skins ---------------------------------------------------
 
-function newVoiceId(): string {
-  const rand = (crypto.randomUUID?.() || `${Date.now()}${Math.random()}`).replace(/[^a-z0-9]/gi, "");
-  return `vs_${rand.slice(0, 16)}`;
-}
-
 /** Adds a voice made at Fish Audio, by its id or the address of its page there. */
 export async function addVoice(
   displayName: string,
@@ -588,13 +706,11 @@ export async function createFinetuneVoice(
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error("Not signed in.");
 
-  const voiceId = newVoiceId();
+  const { voiceId } = (await httpsCallable<{ sizes: number[] }, { voiceId: string }>(functions, "grantRecordings")({ sizes: files.map((f) => f.size) })).data;
   const sourcePaths: string[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    const ext = f.name.toLowerCase().endsWith(".wav") ? "wav" : "mp3";
-    const p = `users/${uid}/voices/${voiceId}/source-${i}.${ext}`;
-    await uploadBytes(storageRef(storage, p), f, { contentType: f.type || `audio/${ext === "wav" ? "wav" : "mpeg"}` });
+  for (const [i, f] of files.entries()) {
+    const p = `training/${uid}/${voiceId}/${i}`;
+    await uploadBytes(storageRef(storage, p), f, { contentType: f.type || (f.name.toLowerCase().endsWith(".wav") ? "audio/wav" : "audio/mpeg") });
     sourcePaths.push(p);
   }
 
@@ -617,21 +733,9 @@ export async function deleteVoiceSkin(voiceId: string): Promise<void> {
   await fn({ voiceId });
 }
 
-/**
- * Rename a custom voice. Writes directly to settings/{uid}.voiceSkins.{id}.displayName
- * (owner-writable per rules); the new name propagates to the article-level voice
- * picker, which labels clones from this displayName via getSettings.
- */
-export async function renameVoiceSkin(
-  voiceId: string,
-  displayName: string,
-): Promise<void> {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error("Not signed in.");
+/** The new name shows in the article's voice picker too, which gets its names from getSettings. */
+export async function renameVoiceSkin(voiceId: string, displayName: string): Promise<void> {
   const name = displayName.trim();
   if (!name) throw new Error("Name cannot be empty.");
-  await updateDoc(doc(db, "settings", uid), {
-    [`voiceSkins.${voiceId}.displayName`]: name,
-  });
+  await updateUserSettings({ voiceName: { id: voiceId, name } });
 }
-

@@ -15,12 +15,6 @@ test("labels are read out of whatever stands around them, and cut to size", () =
   assert.throws(() => read('{"headline":"x"}'));
 });
 
-test("tidying refuses other words", () => {
-  const part = "One two three four five six seven eight nine ten eleven twelve.";
-  assert.equal(asks.tidy(part).read(`\`\`\`\n## One\n\n${part.slice(4)}\n\`\`\``), `## One\n\n${part.slice(4)}`);
-  assert.throws(() => asks.tidy(part).read("Something else altogether."));
-});
-
 test("a chat ends with the question and drops the name before the answer", () => {
   const { prompt, read } = asks.chat([{ role: "user", content: "Why?" }], "Text");
   assert.match(prompt, /User: Why\?\n\nWrite bitsin's next answer/);

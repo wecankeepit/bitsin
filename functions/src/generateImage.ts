@@ -1,9 +1,10 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
-import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { requirePerson, requireOwnArticle } from "./auth";
 import { fileUrl } from "./files";
 import { imageGeneration } from "./openrouter";
 import { darkEdges, forThePage } from "./picture";
+import { metered } from "./meter";
 import { AI_SECRETS, whoAsks } from "./who";
 
 const IMAGE_PROMPT = `Create a black and white illustration. Strict requirements:
@@ -22,7 +23,7 @@ Based on this article, draw a simple object or scene that relates to its topic:
 export const generateArticleImage = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 900, memory: "1GiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
 
     const { articleId } = request.data as { articleId: string };
     if (!articleId) {
@@ -53,7 +54,8 @@ export const generateArticleImage = onCall(
 
     console.log("generateArticleImage: generating for", article.title);
 
-    const { data } = await imageGeneration(whoAsks(uid, request.data), prompt);
+    const who = await whoAsks(uid, request.data);
+    const { data } = await metered(uid, () => imageGeneration(who, prompt));
 
     const [buffer, imageDark] = await Promise.all([forThePage(data), darkEdges(data)]);
 

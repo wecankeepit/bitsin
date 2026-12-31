@@ -1,9 +1,9 @@
 /**
  * Reading an article aloud.
  *
- * Unless the reader has picked a voice, the browser reads with its own (frontend/src/components/SpeechPlayer.tsx) and nothing here runs: none of the
- * owner's subscriptions can speak yet. A picked voice is one bloomwinnow may spend his API credit on, or one trained on his own
- * GPU (selfHosted.ts).
+ * Unless the reader has picked a voice, the browser reads with its own (frontend/src/components/SpeechPlayer.tsx) and nothing here runs: no
+ * subscription can speak yet. A picked voice is one bloomwinnow may spend the reader's API credit on, or one trained on their
+ * own GPU server (selfHosted.ts).
  */
 import { HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
@@ -11,13 +11,14 @@ import { execFile } from "child_process";
 import { createHash } from "crypto";
 import ffmpegPath from "ffmpeg-static";
 import { requireOwnArticle } from "./auth";
+import { roomFor } from "./meter";
 import { askSpeech, listVoices, NoAnswer } from "./bloomwinnow";
 import { fileUrl, signedReadUrl } from "./files";
 import { ensureEars } from "./generateEars";
 import { chatCompletion, getUserSettings, type VoiceSkin } from "./openrouter";
-import { readSelfHosted } from "./selfHosted";
+import { readSelfHosted, serverOf } from "./selfHosted";
 import { generateWordTimestamps, type AudioSpan } from "./ttsSync";
-import { whoAsks, type Who } from "./who";
+import { subscriptionsOf, whoAsks, type Who } from "./who";
 
 const CHUNK_CHARS = 4000; // what bloomwinnow takes in one ask
 const PARALLEL = 5;
@@ -71,7 +72,8 @@ export function pieces(text: string, max = CHUNK_CHARS): { text: string; charSta
 /** Any audio file as MP3 at the constant rate, without the header frame that would play as a click between two pieces. */
 export function toMp3(audio: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const args = ["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-ar", "24000", "-ac", "1",
+    // The audio may come from anybody's server: a playlist in its place opens no file and no address.
+    const args = ["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-ar", "24000", "-ac", "1",
       "-b:a", "128k", "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "pipe:1"];
     const child = execFile(ffmpegPath || "ffmpeg", args, { encoding: "buffer", maxBuffer: 256 * 1024 * 1024 }, (err, out) => {
       if (err || !out.length) reject(new Error(`The audio could not be converted: ${err?.message.slice(-200) || "nothing came out"}`));
@@ -115,8 +117,10 @@ async function clonedVoice(skin: VoiceSkin): Promise<{ models: string[]; id: str
 }
 
 async function paidReader(uid: string, models: string[], id: string | undefined, style: () => Promise<string>): Promise<Reader> {
-  // Always the owner's bloomwinnow, also while the page asks its questions through OpenRouter, which has no voices here.
-  const { key } = whoAsks(uid);
+  // Always the reader's bloomwinnow, also while the page asks its questions through OpenRouter, which has no voices here.
+  const who = await subscriptionsOf(uid);
+  if (!who) throw new HttpsError("failed-precondition", "This voice is read through bloomwinnow. Add a key of yours in Settings, under \"Who answers\".");
+  const { key } = who;
   const list = await listVoices(key);
   const offered = models.map((m) => list.find((v) => v.id === m)).filter((v) => v?.available);
   if (!offered.length) {
@@ -156,8 +160,9 @@ async function readPiece(read: Reader, text: string, name: string, round: number
     try {
       const mp3 = await toMp3(await read(text, `${name}|${n}`));
       const sec = mp3.length / BYTES_PER_SEC;
-      if (sec >= least) return mp3;
-      why = `it was cut off: ${sec.toFixed(1)}s for ${text.length} characters`;
+      if (sec > 60 + text.length / 4) why = `it is far too long: ${sec.toFixed(1)}s for ${text.length} characters`;
+      else if (sec >= least) return mp3;
+      else why = `it was cut off: ${sec.toFixed(1)}s for ${text.length} characters`;
     } catch (err) {
       if (err instanceof HttpsError) throw err;
       why = (err as Error).message;
@@ -215,10 +220,14 @@ export async function narrate(req: Request): Promise<Narration> {
   if (!text) throw new HttpsError("failed-precondition", "No text available to read aloud.");
 
   let read: Reader;
-  if (skin?.provider === "selfhosted") read = (piece) => readSelfHosted(piece, skin);
+  const server = await serverOf(uid);
+  if (skin?.provider === "selfhosted") {
+    if (!server) throw new HttpsError("failed-precondition", "This voice is read on a server of your own. Add its address in Settings, under \"My Voices\".");
+    read = (piece) => readSelfHosted(server, piece, skin);
+  }
   else {
     const cloned = skin ? await clonedVoice(skin) : undefined;
-    read = await paidReader(uid, cloned?.models ?? [model], cloned?.id, () => styleOf(whoAsks(uid), ref, article));
+    read = await paidReader(uid, cloned?.models ?? [model], cloned?.id, async () => styleOf(await whoAsks(uid), ref, article));
   }
 
   const parts = pieces(text);
@@ -242,6 +251,8 @@ export async function narrate(req: Request): Promise<Narration> {
     throw new Error(`The narration came out too short: ${durationSec.toFixed(0)}s for ${text.length} characters.`);
   }
 
+  const more = at - (had?.sizeBytes ?? 0);
+  if (article.guest) await roomFor(uid, more);
   await bucket.file(path).save(Buffer.concat(audio), {
     contentType: "audio/mpeg",
     metadata: { cacheControl: "public, max-age=31536000" },
@@ -250,12 +261,13 @@ export async function narrate(req: Request): Promise<Narration> {
   const audioUrl = `${fileUrl(path)}&v=${Date.now()}`;
   await ref.update({
     [`ttsFiles.${key}`]: { durationSec, sizeBytes: at, createdAt: admin.firestore.FieldValue.serverTimestamp(), audioUrl },
+    ...(article.guest ? { bytes: admin.firestore.FieldValue.increment(more) } : {}),
   });
 
   // Word timings, against the audio's own positions; without them the reading still plays.
   let quality = null;
   try {
-    quality = await generateWordTimestamps(articleId, level, path, text, suffix, spans);
+    if (server?.urls.align) quality = await generateWordTimestamps(server, articleId, level, path, text, suffix, spans);
   } catch (err) {
     console.warn(`narration: ${articleId}/${key} has no word timings:`, err);
   }

@@ -676,3 +676,21 @@ body {
     font-size: max(16px, 1rem);
   }
 }
+
+/* /save: a tap takes a piece of the page away (components/SavePage.tsx). */
+.paper img { max-width: 100%; height: auto; }
+.paper a { overflow-wrap: anywhere; }
+.paper.no-pictures img { display: none; }
+@media screen {
+  .paper :is(figure, img, p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, table, dl, hr) { cursor: pointer; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .paper :is(figure, img, p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, table, dl, hr):hover:not(:has(:is(figure, img, p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, table, dl, hr):hover)) {
+    outline: 2px solid #c0392b; outline-offset: 3px;
+  }
+}
+@media print {
+  wikiware-box { visibility: hidden !important; }
+  .screen { background: none !important; color: #000 !important; }
+  .paper, .paper * { color: #000 !important; }
+}

@@ -2,7 +2,7 @@
 process.env.OPENROUTER_SEAL = "0".repeat(64);
 const admin = require("firebase-admin");
 if (!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new Error("Only in the emulators: npm run test:emulator");
-if (!admin.apps.length) admin.initializeApp({ projectId: "demo-bitsin" });
+if (!admin.apps.length) admin.initializeApp({ projectId: "demo-bitsin", storageBucket: "demo-bitsin.appspot.com" });
 const AUTH = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/accounts`;
 const post = async (what, body) => (await fetch(`${AUTH}:${what}?key=x`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
 

@@ -1,16 +1,18 @@
 /**
- * reader.js: everything a visitor does with their library, as one address. POST { do, … } with their Google sign-in as a bearer token.
+ * reader.js: what everybody can do with their library without an AI account of their own, as one address. POST { do, … } with their
+ * Google sign-in as a bearer token. The functions in ../functions do the questions for whoever has one.
  *
- *   add      { kind: 'link', url } | { kind: 'text', text, title? } | { kind: 'pdf', pdf: base64, name }   → { id }
+ *   add      { kind: 'link', url } | { kind: 'text', text, title? } | { kind: 'pdf', pdf: base64, name }
+ *              → { id, unread }          an unread one is a PDF: the page has it read by `reprocess_article`
+ *   picture  { url }                     → { type, data: base64 }     for a page that its reader saves as a PDF (frontend/src/clip)
  *   label    { id }                      a title, a headline and tags                       → { title, headline, tags }
  *   shorten  { id, level }               → { text }
  *   extend   { id, direction }           → { text }
  *   chat     { id, level?, messages }    → { text }
- *   tidy     { id, part }                repairs how one part is laid out, words unchanged  → { part, text }
  *   remove   { id }
  *   leave    {}                          deletes the library and the account
  *
- * The questions among them (label to tidy) run on free models, or on the AI account whose `pass` or `plans` comes along, as in wikiware/site.js.
+ * The questions among them (label to chat) run on free models, or on the AI account whose `pass` or `plans` comes along, as in wikiware/site.js.
  * There is no third way: this codebase has no key of the owner's to fall back to.
  */
 const admin = require("firebase-admin");
@@ -21,12 +23,12 @@ const { viaBrowser } = require("./wikiware/plans");
 const asks = require("./asks");
 const library = require("./library");
 const text = require("./text");
-const { fetchPage } = require("./page");
+const { fetchPage, fetchPicture } = require("./page");
 const { site: SITE, secrets } = require("./wikiware.settings");
 
 const { say } = library;
-const MOST_PDF = 12 * 1024 * 1024;
-const ADDS_A_DAY = 40;
+const MOST_PDF = 20 * 1024 * 1024;
+const ADDS_A_DAY = 40, PICTURES_A_DAY = 300;
 const USED_UP = "Today’s free AI is used up. It comes back at midnight UTC, or you can use your own AI, free or paid.";
 
 const gatewayDoc = () => admin.firestore().doc("wikiwarePrivate/gateway");
@@ -59,7 +61,7 @@ async function question({ prompt, read }, { body, uid, address, started }) {
 
   const deadline = started + 240_000;
   const ask = over || (held ? accounts.asker(held, { deadline })
-    : free.asker({ signIn, deadline, first: free.CAREFUL_FIRST, zone: typeof body.zone === "string" ? body.zone.slice(0, 60) : "", log: (line) => console.log("[reader] model", JSON.stringify(line)) }));
+    : free.asker({ signIn, deadline, first: free.CAREFUL, zone: typeof body.zone === "string" ? body.zone.slice(0, 60) : "", log: (line) => console.log("[reader] model", JSON.stringify(line)) }));
   const work = async () => {
     const got = await ask(prompt, read);
     let value = got.value;
@@ -82,16 +84,10 @@ const waits = (got) => typeof got.ask === "string";
 
 async function fetched(body) {
   if (body.kind === "text") return { title: text.oneLine(body.title).slice(0, 300), text: text.fromPaste(typeof body.text === "string" ? body.text.slice(0, 2_000_000) : "") };
-  if (body.kind === "pdf") {
-    const bytes = Buffer.from(typeof body.pdf === "string" ? body.pdf : "", "base64");
-    if (bytes.length > MOST_PDF) throw say("That PDF is over 12 MB, which is the most.");
-    if (bytes.subarray(0, 1024).indexOf("%PDF-") < 0) throw say("That file isn’t a PDF.");
-    const got = await pdf(bytes);
-    return { ...got, title: got.title || text.oneLine(body.name).replace(/\.pdf$/i, "").slice(0, 300) };
-  }
+  if (body.kind === "pdf") return { ...pdf(Buffer.from(typeof body.pdf === "string" ? body.pdf : "", "base64")), name: text.oneLine(body.name) };
   if (body.kind === "link") {
     const page = await fetchPage(String(body.url || "").trim().slice(0, 2000));
-    if (page.type === "pdf") return { ...await pdf(page.body), sourceUrl: page.url };
+    if (page.type === "pdf") return { ...pdf(page.body), name: decoded(new URL(page.url).pathname.split("/").pop()), sourceUrl: page.url };
     if (page.type === "text") return { text: text.fromPaste(page.body), sourceUrl: page.url };
     const got = text.fromHtml(page.body, page.url);
     if (!got || text.wordsIn(got.text).length < 40) throw say("bitsin found no article on that page. Some pages only show their text to a signed-in reader: save the page as a PDF and add that, or paste its text.");
@@ -99,44 +95,52 @@ async function fetched(body) {
   }
   throw say("Add a link, a PDF or some text.");
 }
-const pdf = (bytes) => text.fromPdf(bytes).catch((error) => {
-  if (error.say) throw error;
-  throw say(/password/i.test(error.message) ? "That PDF needs a password, so bitsin can’t read it." : "That PDF couldn’t be read. It may be damaged.");
-});
+const decoded = (name) => { try { return decodeURIComponent(name); } catch { return name; } };
+function pdf(bytes) {
+  if (bytes.length > MOST_PDF) throw say("That PDF is over 20 MB, which is the most.");
+  if (bytes.subarray(0, 1024).indexOf("%PDF-") < 0) throw say("That file isn’t a PDF.");
+  return { bytes };
+}
 
 const DO = {
   async add({ body, uid }) {
     if (!limits.burstRateLimit(`add:${uid}`, 10)) throw say("Too many at once. Try again in a minute.", 429);
     if (!await limits.checkDailyIpLimit(`add:${uid}`, ADDS_A_DAY)) throw say(`${ADDS_A_DAY} new articles a day is the most. Come back tomorrow.`, 429);
-    const got = await fetched(body), parts = text.partsOf(got.text);
-    if (!parts.length) throw say(body.kind === "text" ? "There is no text to keep yet." : "There is no text in it. A scan holds only pictures of its pages, which bitsin can’t read.");
-    return { id: await library.save(uid, { ...got, parts, kind: body.kind }) };
+    const got = await fetched(body);
+    if (got.bytes) return { id: await library.savePdf(uid, got), unread: true };
+    if (!got.text.trim()) throw say("There is no text to keep yet.");
+    return { id: await library.save(uid, got), unread: false };
+  },
+  async picture({ body, uid }) {
+    if (!limits.burstRateLimit(`picture:${uid}`, 60) || !await limits.checkDailyIpLimit(`picture:${uid}`, PICTURES_A_DAY)) throw say("Too many pictures. Try again later.", 429);
+    const { type, body: bytes } = await fetchPicture(String(body.url || "").slice(0, 4000));
+    return { type, data: bytes.toString("base64") };
   },
   async label(at) {
     const { uid, body: { id } } = at, article = await library.open(uid, id);
-    const got = await question(asks.label(article.title, article.parts.join("\n\n")), at);
+    const got = await question(asks.label(article.title, article.fullText), at);
     if (waits(got)) return got;
-    await library.rename(uid, id, got.value);
+    await library.rename(id, article, got.value);
     return { ...got.value, cost: got.cost };
   },
   async shorten(at) {
     const { uid, body: { id, level } } = at;
     if (!Object.hasOwn(asks.LEVELS, level)) throw say("No such length.");
-    const article = await library.open(uid, id), whole = article.parts.join("\n\n");
+    const article = await library.open(uid, id), whole = article.fullText;
     if (article.summaries?.[level]) return { text: article.summaries[level] };
     if (whole.length > (asks.MOST_FOR[level] || Infinity)) throw say("This article is too long to be shortened so little. Pick a shorter length.");
     const got = await question(asks.shorten(level, whole), at);
     if (waits(got)) return got;
-    await library.keep(uid, id, `summaries.${level}`, got.value);
+    await library.keep(id, `summaries.${level}`, got.value);
     return { text: got.value, cost: got.cost };
   },
   async extend(at) {
     const { uid, body: { id, direction } } = at;
     if (!Object.hasOwn(asks.EXTEND, direction)) throw say("Before or after?");
     const article = await library.open(uid, id);
-    const got = await question(asks.extend(direction, article.parts.join("\n\n")), at);
+    const got = await question(asks.extend(direction, article.fullText), at);
     if (waits(got)) return got;
-    await library.keep(uid, id, direction, got.value);
+    await library.keep(id, `extrapolations.${direction}`, got.value);
     return { text: got.value, cost: got.cost };
   },
   async chat(at) {
@@ -145,19 +149,10 @@ const DO = {
       .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content.slice(0, 6000) }));
     if (talk[talk.length - 1]?.role !== "user") throw say("Ask something first.");
     const article = await library.open(uid, id);
-    const got = await question(asks.chat(talk, (Object.hasOwn(asks.LEVELS, level) && article.summaries?.[level]) || article.parts.join("\n\n")), at);
+    const got = await question(asks.chat(talk, (Object.hasOwn(asks.LEVELS, level) && article.summaries?.[level]) || article.fullText), at);
     return waits(got) ? got : { text: got.value, cost: got.cost };
   },
-  async tidy(at) {
-    const { uid, body: { id, part } } = at, article = await library.open(uid, id);
-    if (!Number.isInteger(part) || part < 0 || part >= article.parts.length) throw say("No such part.");
-    if (article.tidied.includes(part)) return { part, text: article.parts[part] };
-    const got = await question(asks.tidy(article.parts[part]), at);
-    if (waits(got)) return got;
-    if (!await library.replacePart(uid, id, part, article.parts[part], got.value)) throw say("This article changed in another window. Open it again.", 409);
-    return { part, text: got.value, cost: got.cost };
-  },
-  async remove({ uid, body: { id } }) { await library.open(uid, id); await library.remove(uid, id); return {}; },
+  async remove({ uid, body: { id } }) { await library.remove(uid, id); return {}; },
   async leave({ uid }) { await library.leave(uid); return {}; },
 };
 const ALWAYS = ["remove", "leave"];
@@ -182,7 +177,7 @@ async function handler(req, res) {
 
 const options = {
   region: "us-central1", cors: [...SITE.origins, /^http:\/\/localhost(:\d+)?$/], invoker: "public",
-  timeoutSeconds: 300, memory: "1GiB", maxInstances: 4, concurrency: 20,
+  timeoutSeconds: 300, memory: "1GiB", maxInstances: 4, concurrency: 8,
   secrets,   // the sealing words of the prompt box: the only secret here
 };
 

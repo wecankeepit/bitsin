@@ -1,5 +1,5 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { requireAllowedUser } from "./auth";
+import { requirePerson } from "./auth";
 import { chatCompletion } from "./openrouter";
 import { AI_SECRETS, whoAsks } from "./who";
 
@@ -22,7 +22,7 @@ interface ChatMessage {
 export const chatWithArticle = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
 
     const { messages, currentText } = request.data as {
       articleId: string;
@@ -53,7 +53,7 @@ export const chatWithArticle = onCall(
       })),
     ];
 
-    const response = await chatCompletion(whoAsks(uid, request.data), orMessages, {
+    const response = await chatCompletion(await whoAsks(uid, request.data), orMessages, {
       temperature: 0.7,
       max_tokens: 2048,
     });

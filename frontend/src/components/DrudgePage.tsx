@@ -119,16 +119,16 @@ function DrudgeImage({ article, splash }: { article: Article; splash?: boolean }
   );
 }
 
-export default function DrudgePage({ load = fetchArticles }: { load?: () => Promise<Article[]> }) {
+export default function DrudgePage() {
   const [articles, setArticles] = useState<Article[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    load()
+    fetchArticles()
       .then(setArticles)
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [load]);
+  }, []);
 
   const pageArticles = useMemo(() => {
     const { tagCounts, maxCount } = buildTagAffinity(articles);

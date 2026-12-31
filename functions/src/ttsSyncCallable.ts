@@ -1,7 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
-import { requireAllowedUser, requireOwnArticle } from "./auth";
-import { MODAL_SECRETS } from "./selfHosted";
+import { requirePerson, requireOwnArticle } from "./auth";
+import { metered } from "./meter";
+import { MODAL_SECRETS, serverOf } from "./selfHosted";
 import { generateWordTimestamps } from "./ttsSync";
 
 /** Word timings for a narration that has none yet. */
@@ -12,7 +13,11 @@ export const generateTtsSync = onCall(
     secrets: MODAL_SECRETS,
   },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
+
+    // Without a server for it the audio still plays, only without the highlighted words.
+    const server = await serverOf(uid);
+    if (!server?.urls.align) return { success: false };
 
     const { articleId, level, voiceSuffix } = request.data as {
       articleId: string;
@@ -77,7 +82,7 @@ export const generateTtsSync = onCall(
 
     // No stored chunk spans for pre-existing audio, so the aligner uses its
     // self-anchoring window mode.
-    await generateWordTimestamps(articleId, level, audioPath, text, suffix);
+    await metered(uid, () => generateWordTimestamps(server, articleId, level, audioPath, text, suffix));
 
     return { success: true };
   },
@@ -92,7 +97,7 @@ export const generateTtsSync = onCall(
 export const deleteTtsSync = onCall(
   { timeoutSeconds: 60 },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
 
     const { articleId, level, voiceSuffix } = request.data as {
       articleId: string;

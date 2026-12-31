@@ -1,0 +1,19 @@
+{
+  "parts": {
+    "site": { "at": "[data-story=\"site\"]", "side": "after", "name": "bitsin", "whole": true },
+    "prompt-box": { "at": "wikiware-box .spot", "side": "after", "name": "the box at the bottom", "control": true, "corner": false },
+    "top-bar": { "at": "[data-story=\"top-bar\"]", "side": "after", "name": "the bar at the top" },
+    "front-pages": { "at": "[data-story=\"front-pages\"]", "side": "after", "name": "the front pages" },
+    "sign-in": { "at": "[data-story=\"sign-in\"]", "name": "the sign-in" },
+    "add": { "at": "[data-story=\"add\"]", "side": "after", "name": "adding something to read" },
+    "library": { "at": "[data-story=\"library\"]", "side": "after", "name": "the library" },
+    "reader": { "at": "[data-story=\"reader\"]", "side": "after", "name": "the reading page" },
+    "lengths": { "at": "[data-story=\"lengths\"]", "side": "after", "name": "the lengths" },
+    "listen": { "at": "[data-story=\"listen\"]", "side": "after", "name": "reading aloud" },
+    "focus": { "at": "[data-story=\"focus\"]", "name": "the focus mode" },
+    "account": { "at": "[data-story=\"account\"]", "side": "after", "name": "the account and the AI that answers" },
+    "cost": { "at": "[data-story=\"account\"]", "side": "after", "name": "the account and the AI that answers" },
+    "offline": { "at": "[data-story=\"offline\"]", "name": "reading without a connection" },
+    "privacy": { "at": "[data-story=\"privacy\"]", "side": "after", "name": "who can see what" }
+  }
+}

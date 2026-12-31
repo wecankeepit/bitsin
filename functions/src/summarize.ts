@@ -1,6 +1,6 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
-import { requireAllowedUser, requireOwnArticle } from "./auth";
+import { requirePerson, requireOwnArticle } from "./auth";
 import { chatCompletion } from "./openrouter";
 import { AI_SECRETS, whoAsks } from "./who";
 
@@ -15,7 +15,7 @@ const LEVEL_PROMPTS: Record<string, string> = {
 export const summarize = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
 
     const { articleId, level } = request.data as {
       articleId: string;
@@ -41,7 +41,7 @@ export const summarize = onCall(
     }
 
     const text = await chatCompletion(
-      whoAsks(uid, request.data),
+      await whoAsks(uid, request.data),
       [{ role: "user", content: `${LEVEL_PROMPTS[level]}\n\n---\n\n${article.fullText}` }],
       { temperature: 0.3, max_tokens: 8192 },
     );
@@ -59,7 +59,7 @@ const EXTRAPOLATE_PROMPTS = {
 export const extrapolate = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 540, memory: "512MiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
 
     const { articleId, direction } = request.data as {
       articleId: string;
@@ -81,7 +81,7 @@ export const extrapolate = onCall(
     requireOwnArticle(uid, article);
 
     const text = await chatCompletion(
-      whoAsks(uid, request.data),
+      await whoAsks(uid, request.data),
       [{ role: "user", content: `${EXTRAPOLATE_PROMPTS[direction]}\n\n---\n\n${article.fullText}` }],
       { temperature: 0.7, max_tokens: 4096 },
     );

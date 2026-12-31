@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useMatch } from "react-router-dom";
 import { doc, getDoc } from "firebase/firestore";
-import { db } from "../firebase";
+import { auth, db } from "../firebase";
 import { setArticleShared } from "../services/api";
 
 /**
@@ -14,16 +14,18 @@ export default function ShareControl() {
   const id = match?.params.id ?? null;
   const [open, setOpen] = useState(false);
   const [shared, setShared] = useState<boolean | null>(null);
+  const [mine, setMine] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShared(null);
+    setMine(false);
     setOpen(false);
     if (!id) return;
     getDoc(doc(db, "articles", id))
-      .then((s) => setShared(s.exists() ? s.data().shared === true : false))
+      .then((s) => { setMine(s.exists() && s.data().userId === auth.currentUser?.uid); setShared(s.exists() ? s.data().shared === true : false); })
       .catch(() => setShared(false));
   }, [id]);
 
@@ -36,7 +38,7 @@ export default function ShareControl() {
     return () => document.removeEventListener("mousedown", onOutside);
   }, [open]);
 
-  if (!id) return null;
+  if (!id || !mine) return null;
 
   const url = `${window.location.origin}/article/${id}`;
 
@@ -69,6 +71,7 @@ export default function ShareControl() {
   return (
     <div ref={popRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
       <button
+        data-story="privacy"
         onClick={() => setOpen((o) => !o)}
         title={active ? "Shared — anyone with the link can view" : "Share this article"}
         className={active

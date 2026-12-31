@@ -3,12 +3,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isAllowedUser() {
-      return request.auth != null
-          && exists(/databases/$(database)/documents/allowedUsers/$(request.auth.uid));
-    }
-
-    // The allowlist opens bitsin, not anybody else's library.
+    // Anybody who signs in has a library, and nobody sees another's.
     function isMine(article) {
       return request.auth != null && article.get('userId', null) == request.auth.uid;
     }
@@ -21,16 +16,17 @@ service cloud.firestore {
       // Public read when the owner has flipped the share toggle on; the
       // article id is an unguessable 20-char Firestore id acting as the
       // capability token, so shared articles can be opened but never listed.
-      allow get: if (resource == null && isAllowedUser())
+      allow get: if (resource == null && request.auth != null)
           || isMine(resource.data) || resource.data.get('shared', false) == true;
       allow list: if isMine(resource.data);
-      allow create: if isAllowedUser() && isMine(request.resource.data);
-      allow update: if isAllowedUser() && isMine(resource.data) && isMine(request.resource.data);
-      allow delete: if isAllowedUser() && isMine(resource.data);
-    }
-
-    match /articles/{articleId}/ttsAudio/{level} {
-      allow read, write: if isAllowedUser() && isMine(parent(articleId));
+      // The functions write articles, so that no page of a shared one can hold
+      // a script. From the browser only the reader's own marks change.
+      allow update: if isMine(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+              ['lastReadAt', 'shared', 'activeFullVoice', 'ttsLastPosition', 'ttsPositions'])
+          && (request.resource.data.get('shared', false) is bool)
+          && (request.resource.data.get('activeFullVoice', '') is string)
+          && (request.resource.data.get('lastReadAt', null) == null || request.resource.data.lastReadAt is timestamp);
     }
 
     match /articles/{articleId}/ttsSync/{level} {
@@ -42,34 +38,16 @@ service cloud.firestore {
     // progress; only the queue functions (admin SDK, which bypasses rules)
     // may write.
     match /ttsJobs/{articleId} {
-      allow read: if isAllowedUser() && resource.data.uid == request.auth.uid;
+      allow read: if request.auth != null && resource.data.uid == request.auth.uid;
       allow write: if false;
     }
 
     match /settings/{uid} {
-      allow read, write: if isAllowedUser() && request.auth.uid == uid;
-    }
-
-    match /allowedUsers/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
       allow write: if false;
     }
 
-    // Everybody who isn't on the allowlist: a library of their own, under
-    // their own id and apart from `articles`. The `reader` function
-    // (functions-visitor/) writes it, within its limits. From the browser only
-    // the reading marks change.
-    match /visitors/{uid}/{rest=**} {
-      allow read: if request.auth != null && request.auth.uid == uid;
-    }
-    match /visitors/{uid}/articles/{articleId} {
-      allow update: if request.auth != null && request.auth.uid == uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastReadAt', 'place'])
-          && (request.resource.data.get('lastReadAt', null) == null || request.resource.data.lastReadAt is timestamp)
-          && (request.resource.data.get('place', null) == null || request.resource.data.place is int);
-    }
-
-    // Anything not named here, such as the prompt box's own records and the
-    // limits, is closed to every browser.
+    // Anything not named here, such as people's saved keys, the limits
+    // and the prompt box's own records, is closed to every browser.
   }
 }

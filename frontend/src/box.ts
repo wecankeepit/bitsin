@@ -27,6 +27,7 @@ export function startBox(): void {
     watch: { words: "public" },
     protect: ["[data-keep]"],
     suggestions: ["What can I do here?", "Make the letters larger", "Give it a warm paper look"],
+    story: "/story.json",
     changed: () => { version += 1; listeners.forEach((l) => l()); },
   });
 }

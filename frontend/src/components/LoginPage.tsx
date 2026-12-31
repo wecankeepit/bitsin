@@ -54,18 +54,19 @@ export default function LoginPage() {
   return (
     <main className="screen flex items-center justify-center bg-(--color-paper) dark:bg-(--color-dark-paper)">
       <div data-public className="text-center max-w-sm px-6 py-8 w-full">
-        <h1 className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">
+        <h1 data-story="site" className="font-sans font-bold text-4xl tracking-tight text-(--color-ink) dark:text-(--color-dark-ink) mb-2">
           bitsin
         </h1>
         <p className="text-(--color-muted) dark:text-(--color-dark-muted) mb-6 text-sm">
           your personal reading room
         </p>
         <ul className="text-sm text-left text-(--color-ink) dark:text-(--color-dark-ink) mb-8 space-y-2 list-disc pl-5">
-          <li>Add a web page, a PDF or any text. Your library is yours alone.</li>
-          <li>Read it in full, or shortened to a half, a paragraph or a single sentence.</li>
-          <li>Listen to it, and ask questions about it.</li>
+          <li data-story="add">Add a web page, a PDF or any text, or have a Google Drive folder watched for new PDFs. Your library is yours alone.</li>
+          <li data-story="lengths">Read it in full, or shortened to a half, a paragraph or a single sentence.</li>
+          <li data-story="listen">Listen to it, and ask questions about it.</li>
         </ul>
         <button
+          data-story="sign-in"
           onClick={handleLogin}
           disabled={loading}
           className="w-full py-3 px-6 bg-(--color-ink) dark:bg-(--color-dark-ink) text-(--color-paper) dark:text-(--color-dark-paper) rounded-lg font-medium text-sm hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50"
@@ -73,7 +74,7 @@ export default function LoginPage() {
           {loading ? "Signing in..." : "Sign in with Google"}
         </button>
 
-        <p className="mt-3 text-xs text-(--color-muted) dark:text-(--color-dark-muted)">
+        <p data-story="account" className="mt-3 text-xs text-(--color-muted) dark:text-(--color-dark-muted)">
           Free for anyone. Free AI models answer, or an AI account you already have.
         </p>
 

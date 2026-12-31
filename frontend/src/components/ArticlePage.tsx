@@ -16,12 +16,16 @@ import {
   subscribeTtsSync,
   triggerTtsSync,
   getSettings,
+  hasOwnAi,
+  labelArticle,
+  NEEDS_OWN_AI,
   generateEars,
   describeEars,
   setArticleActiveVoice,
   type WordTimestamp,
   type VoiceSkin,
   type OfferedVoice,
+  type UserSettingsResponse,
 } from "../services/api";
 import type { Article, SummaryLevel, ChatMessage } from "../types";
 import { pictureInTurn } from "../services/pictures";
@@ -30,7 +34,11 @@ import LengthControl from "./LengthControl";
 import VoicePicker, { type VoiceOption } from "./VoicePicker";
 import AudioPlayer from "./AudioPlayer";
 import SpeechPlayer from "./SpeechPlayer";
-import { canSpeak } from "../visitor/useSpeech";
+import { canSpeak } from "../hooks/useSpeech";
+import { cleanHtml } from "../services/clean";
+import { auth } from "../firebase";
+import { own, useAccount } from "../box";
+import { Problem, QUIET } from "./ui";
 import { spokenHtml, spokenText, timesOf } from "../services/spoken";
 import SyncedText from "./SyncedText";
 import SyncedHtml from "./SyncedHtml";
@@ -113,11 +121,14 @@ function articleFromCache(c: CachedArticle): Article {
   };
 }
 
-export default function ArticlePage({ publicView = false }: { publicView?: boolean } = {}) {
+export default function ArticlePage({ publicView: signedOut = false }: { publicView?: boolean } = {}) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const online = useOnline();
   const [article, setArticle] = useState<Article | null>(null);
+  // An article that somebody else shared is read and heard, and nothing about it changed.
+  const publicView = signedOut || (!!article?.userId && article.userId !== auth.currentUser?.uid);
+  const account = useAccount();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // True when the page is rendering the on-device copy because the cloud doc
@@ -148,6 +159,10 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   const [selectedTier, setSelectedTier] = useState<"fast" | "full" | null>(null);
   // The voice picked in Settings; "" for the browser's own.
   const [narrator, setNarrator] = useState("");
+  const [settings, setSettings] = useState<UserSettingsResponse | null>(null);
+  // What went wrong the last time something was asked for, in words.
+  const [problem, setProblem] = useState("");
+  const failed = useCallback((err: unknown) => setProblem(err instanceof Error && err.message ? err.message : "That did not work. Try again."), []);
   const [voiceSkins, setVoiceSkins] = useState<Record<string, VoiceSkin>>({});
   const [offered, setOffered] = useState<OfferedVoice[]>([]);
   const [voiceProblem, setVoiceProblem] = useState("");
@@ -205,6 +220,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   useEffect(() => {
     if (publicView) return;
     getSettings().then((s) => {
+      setSettings(s);
       setNarrator(s.narrator);
       setVoiceSkins(s.voiceSkins || {});
     }).catch(() => {});
@@ -215,6 +231,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     if (!id) return;
     readMarkedRef.current = false;
     setVoiceOverride(null);
+    setProblem("");
     setLoading(true);
     // Firestore's persistent cache answers this offline for anything read
     // before — but a pinned article has to survive even that being cleared,
@@ -238,7 +255,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
           await fallbackToLocal("Article not found");
         }
       })
-      .catch((err) => fallbackToLocal(err.message))
+      .catch((err) => fallbackToLocal(err.code === "permission-denied" ? "This article isn’t shared, or the link has been turned off." : err.message))
       .finally(() => setLoading(false));
   }, [id]);
 
@@ -287,6 +304,8 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     // Offline this callable hangs until it times out, then latches imageError
     // for the rest of the session. Just don't start it.
     if (!online) return;
+    // Pictures nobody asked for are drawn on a subscription only; anywhere else each one costs its reader something.
+    if (!settings?.subscriptions || account.on) return;
     setGeneratingImage(true);
     pictureInTurn(id)
       .then(({ imageUrl, imageDark }) => {
@@ -297,7 +316,18 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
         setImageError(true);
       })
       .finally(() => setGeneratingImage(false));
-  }, [article, id, generatingImage, imageError, publicView, online, fromLocalCopy, ingestPending]);
+  }, [article, id, generatingImage, imageError, publicView, online, fromLocalCopy, ingestPending, settings, account.on]);
+
+  // An article that was added without any AI still wants its title and tags. They come quietly, or not at all.
+  const labelledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (publicView || !id || !article?.unlabelled || !online || fromLocalCopy || ingestPending || labelledRef.current === id) return;
+    if (own().plans && !own().ready) return;   // that would open a window nobody asked for
+    labelledRef.current = id;
+    labelArticle(id)
+      .then((label) => setArticle((prev) => (prev?.id === id ? { ...prev, ...label, unlabelled: undefined } : prev)))
+      .catch((err) => console.info("No title from the AI:", err.message));
+  }, [article?.unlabelled, id, publicView, online, fromLocalCopy, ingestPending]);
 
   // The voice for this article: one just picked here, else the one kept with
   // the article, else the one from Settings. With none picked it is the audio
@@ -529,7 +559,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   }, [id, currentLevel]);
 
   useEffect(() => {
-    if (publicView || !online || !id || audioQuality !== "full" || fullSyncDocHasDataRef.current) return;
+    if (publicView || !settings?.timings || !online || !id || audioQuality !== "full" || fullSyncDocHasDataRef.current) return;
     // Key the one-shot retry by voice too, so switching to a voice whose sync is
     // missing (e.g. the STT step failed — it's non-fatal) re-attempts once.
     const triggerKey = `${id}/${currentLevel}/${fullKeySuffix}`;
@@ -538,17 +568,17 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     triggerTtsSync(id, currentLevel, fullKeySuffix).catch((err) =>
       console.warn("Sync trigger failed:", err),
     );
-  }, [id, currentLevel, audioQuality, fullKeySuffix, publicView, online]);
+  }, [id, currentLevel, audioQuality, fullKeySuffix, publicView, online, settings?.timings]);
 
   const seeHtml = useMemo(() => {
     if (!article?.fullHtml) return "";
-    return article.fullHtml.replace(/^\s*<h[12][^>]*>[\s\S]*?<\/h[12]>\s*/i, "");
-  }, [article?.fullHtml]);
+    return cleanHtml(article.fullHtml, !publicView).replace(/^\s*<h[12][^>]*>[\s\S]*?<\/h[12]>\s*/i, "");
+  }, [article?.fullHtml, publicView]);
 
   const hearHtml = useMemo(() => {
     if (!article?.hearHtml) return "";
-    return article.hearHtml.replace(/^\s*<h[12][^>]*>[\s\S]*?<\/h[12]>\s*/i, "");
-  }, [article?.hearHtml]);
+    return cleanHtml(article.hearHtml, !publicView).replace(/^\s*<h[12][^>]*>[\s\S]*?<\/h[12]>\s*/i, "");
+  }, [article?.hearHtml, publicView]);
 
   // Ears view is available at full length whenever we have a hear rendering.
   const earsAvailable = currentLevel === "full" && !!hearHtml;
@@ -556,26 +586,30 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   const earsBuildable = !!article?.spineReady && article?.earsStatus !== "ready"
     && article?.earsStatus !== "unavailable";
 
-  const triggerEarsBuild = useCallback(() => {
-    if (!id || earsTriggeredRef.current === id) return;
+  // `asked`: somebody pressed the button, so they are told when it didn't work.
+  const triggerEarsBuild = useCallback((asked = false) => {
+    if (!id || (earsTriggeredRef.current === id && !asked)) return;
     earsTriggeredRef.current = id;
     setEarsBuilding(true);
+    if (asked) setProblem("");
     generateEars(id)
       .then((res) => {
         if (res.built) return fetchArticle(id).then((a) => { if (a) setArticle(a); });
       })
-      .catch((err) => console.warn("generateEars failed:", err))
+      .catch((err) => { console.warn("generateEars failed:", err); if (asked) failed(err); })
       .finally(() => setEarsBuilding(false));
-  }, [id]);
+  }, [id, failed]);
 
   const handleDescribe = useCallback(() => {
     if (!id || describing) return;
     setDescribing(true);
-    describeEars(id)
+    setProblem("");
+    hasOwnAi()
+      .then((can) => { if (!can) throw new Error(NEEDS_OWN_AI); return describeEars(id); })
       .then(() => fetchArticle(id).then((a) => { if (a) { setArticle(a); setViewMode("ears"); } }))
-      .catch((err) => console.warn("describeEars failed:", err))
+      .catch(failed)
       .finally(() => setDescribing(false));
-  }, [id, describing]);
+  }, [id, describing, failed]);
 
   const handleShareText = useCallback(async () => {
     if (!article) return;
@@ -715,6 +749,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     if (level === "full" || article.summaries[level]) return;
 
     setLoadingLevel(level);
+    setProblem("");
     try {
       const text = await summarize(id, level);
       setArticle((prev) =>
@@ -723,7 +758,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
           : prev,
       );
     } catch (err) {
-      console.error("Summarize failed:", err);
+      failed(err);
       setCurrentLevel("full");
     } finally {
       setLoadingLevel(null);
@@ -733,6 +768,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
   const handleExtrapolate = async (direction: "before" | "after") => {
     if (!article || !id) return;
     setLoadingExtrapolation(direction);
+    setProblem("");
     try {
       const text = await extrapolate(id, direction);
       if (direction === "before") {
@@ -767,7 +803,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
         );
       }
     } catch (err) {
-      console.error("Extrapolate failed:", err);
+      failed(err);
     } finally {
       setLoadingExtrapolation(null);
     }
@@ -782,7 +818,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
     setChatMessages(newMessages);
     setChatLoading(true);
     try {
-      const response = await chatWithArticle(id, newMessages, currentText());
+      const response = await chatWithArticle(id, newMessages, currentText(), currentLevel);
       setChatMessages([
         ...newMessages,
         { role: "assistant", content: response },
@@ -792,7 +828,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
         ...newMessages,
         {
           role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "Unknown error"}`,
+          content: err instanceof Error && err.message ? err.message : "That did not work. Try again.",
         },
       ]);
     } finally {
@@ -816,13 +852,15 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
 
   const handleGenerateImage = async () => {
     if (!id || !article) return;
+    setProblem("");
+    if (!await hasOwnAi()) { setProblem(NEEDS_OWN_AI); return; }
     setGeneratingImage(true);
     setImageError(false);
     try {
       const { imageUrl, imageDark } = await generateArticleImage(id);
       setArticle((prev) => (prev ? { ...prev, imageUrl, imageDark: imageDark ?? true } : prev));
     } catch (err) {
-      console.error("Image generation failed:", err);
+      failed(err);
       setImageError(true);
     } finally {
       setGeneratingImage(false);
@@ -921,23 +959,15 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
               Generating image...
             </span>
           </div>
-        ) : imageError ? (
-          <div
-            className="bg-(--color-surface-dim) dark:bg-(--color-dark-surface)"
-            style={{ marginTop: "1rem", borderRadius: "0.5rem", overflow: "hidden", aspectRatio: "2 / 1", display: "flex", alignItems: "center", justifyContent: "center" }}
-          >
-            <button
-              onClick={handleGenerateImage}
-              className="bg-(--color-surface) dark:bg-(--color-dark-surface) border border-(--color-border) dark:border-(--color-dark-border) text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) transition-all cursor-pointer"
-              style={{ padding: "0.5rem 0.75rem", borderRadius: "0.5rem", fontSize: "0.75rem" }}
-            >
-              Draw a picture
-            </button>
+        ) : !publicView && !fromLocalCopy && settings ? (
+          <div style={{ marginTop: "1rem", textAlign: "right" }}>
+            <button type="button" onClick={handleGenerateImage} disabled={!online} className={QUIET}>Draw a picture</button>
           </div>
         ) : null}
 
         {/* Title */}
         <h1
+          data-story="reader"
           className="font-sans font-bold article-title"
           style={{ marginTop: "1rem", marginBottom: "0.5rem", lineHeight: 1.3 }}
         >
@@ -1189,6 +1219,13 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
         }}
       >
         <div style={{ maxWidth: "48rem", marginLeft: "auto", marginRight: "auto", paddingLeft: "0.75rem", paddingRight: "0.75rem", paddingTop: "0.5rem", paddingBottom: "0.5rem", display: "flex", flexDirection: "column", gap: "0.375rem" }}>
+          {problem && (
+            <div data-private style={{ display: "flex", gap: "0.75rem", alignItems: "baseline" }}>
+              <Problem>{problem}</Problem>
+              {problem === NEEDS_OWN_AI && <Link to="/settings" className="text-sm underline underline-offset-2">Settings</Link>}
+              <button type="button" onClick={() => setProblem("")} aria-label="Close" className="ml-auto cursor-pointer">×</button>
+            </div>
+          )}
           {/* Row 1: Length + Audio controls — one line on desktop, wraps on mobile */}
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
             <button
@@ -1238,7 +1275,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
                   disabled={earsBuilding || (!earsAvailable && !earsBuildable)}
                   onClick={() => {
                     if (earsAvailable) setViewMode("ears");
-                    else if (earsBuildable) triggerEarsBuild();
+                    else if (earsBuildable) triggerEarsBuild(true);
                   }}
                   style={{
                     padding: "0.125rem 0.5rem", borderRadius: "9999px",
@@ -1298,7 +1335,7 @@ export default function ArticlePage({ publicView = false }: { publicView?: boole
                   generatingVoices={generatingVoices}
                   onSelect={handleSelectVoice}
                   onGenerate={publicView ? undefined : handleGenerateVoice}
-                  activeNeedsSync={!publicView && !speaksHere && !!knownAudioUrls.full && !(fullWordTimestamps && fullWordTimestamps.length > 0)}
+                  activeNeedsSync={!publicView && !!settings?.timings && !speaksHere && !!knownAudioUrls.full && !(fullWordTimestamps && fullWordTimestamps.length > 0)}
                   problem={voiceProblem}
                   onRetrySync={publicView || !id ? undefined : () => {
                     syncTriggeredRef.current = null;

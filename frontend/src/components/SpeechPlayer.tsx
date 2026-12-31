@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { sentenceAt, type Spoken } from "../services/spoken";
-import type { Block } from "../visitor/blocks";
-import { canSpeak, useSpeech } from "../visitor/useSpeech";
+import { canSpeak, useSpeech, type Block } from "../hooks/useSpeech";
 import type { PlayerProgress } from "./AudioPlayer";
 
 interface Props {
@@ -22,7 +21,7 @@ const SELECT = `h-6 sm:h-7 rounded text-[10px] sm:text-xs cursor-pointer
 
 /** Reads the article with the browser's own voice: free, at once, and also offline. The controls are AudioPlayer's. */
 export default function SpeechPlayer({ textKey, spoken, onProgress, seekFractionRef, startPlaybackRef, togglePlaybackRef }: Props) {
-  const blocks = useMemo<Block[]>(() => [{ kind: "p", sentences: spoken.sentences }], [spoken]);
+  const blocks = useMemo<Block[]>(() => [{ sentences: spoken.sentences }], [spoken]);
   const { at, playing, problem, rate, voices, voice, play, stop, skip, pickRate, pickVoice } = useSpeech(blocks, noop);
   const { starts, length } = spoken;
   const place = at ? starts[at.sentence] ?? 0 : 0;

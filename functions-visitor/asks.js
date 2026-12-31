@@ -1,9 +1,7 @@
 /**
- * asks.js: what bitsin asks a model for a visitor. The wording of the lengths and of what came before and after is the one in functions/src/summarize.ts, and of
+ * asks.js: what bitsin asks a free model. The wording of the lengths and of what came before and after is the one in functions/src/summarize.ts, and of
  * the chat the one in functions/src/chat.ts. An article is a stranger's text: it stands between marks, as material and never as orders.
  */
-const { sameWords } = require("./text");
-
 const LEVELS = {
   half: "Summarize the following text to approximately half its original length. Preserve the key arguments, evidence, and narrative structure. Maintain the original tone and style.",
   quarter: "Summarize the following text to approximately one quarter its original length. Focus on the main thesis, key supporting points, and conclusions.",
@@ -61,14 +59,4 @@ ${MATERIAL}\n\n${article(text.slice(0, 3000))}`,
   },
 });
 
-const tidy = (part) => ({
-  prompt: `The text below was taken out of a PDF or a web page by a program. Repair how it is laid out and change none of its words: join broken lines and hyphenated words, separate paragraphs, mark headings and lists, \
-and leave out only what is not the article (page numbers, running heads, "share", "advertisement", cookie and subscription notices). Never summarize, reorder, correct or add. ${BLOCKS}\n${MATERIAL}\n\n${article(part)}`,
-  read(answer) {
-    const text = some(answer).replace(/<\/?article>/gi, "").trim();
-    if (!sameWords(part, text)) throw new Error("the words changed");
-    return text;
-  },
-});
-
-module.exports = { LEVELS, MOST_FOR, EXTEND, shorten, extend, chat, label, tidy };
+module.exports = { LEVELS, MOST_FOR, EXTEND, shorten, extend, chat, label };

@@ -6,6 +6,7 @@ Object.assign(process.env, { OWNER_UID: "owner", OPENROUTER_SEAL: "a".repeat(64)
 const { openPass, whoAsks } = require("../lib/who");
 const { chatCompletion, imageGeneration, promptOf } = require("../lib/openrouter");
 const { ask, askText, NoAnswer } = require("../lib/bloomwinnow");
+const { openOwnKey, sealOwnKey } = require("../lib/ownKey");
 const { pieces } = require("../lib/narration");
 
 let reply = () => null;
@@ -21,17 +22,23 @@ test("a pass made by the wikiware function opens here, once it is the same words
   assert.equal(openPass(pass, "b".repeat(64)), null);
   assert.equal(openPass(pass, words, Date.now() + 6 * 60_000), null);
   assert.equal(openPass(seal({ provider: "openrouter", key: "sk" }, "cookie"), words), null);
-  assert.deepEqual(whoAsks("anyone", { pass }), { uid: "anyone", on: "openrouter", key: "sk-or-v1-made-up" });
+  assert.deepEqual(await whoAsks("anyone", { pass }), { uid: "anyone", on: "openrouter", key: "sk-or-v1-made-up" });
 });
 
-test("only the owner's questions go to bloomwinnow", () => {
-  assert.equal(whoAsks("owner").on, "bloomwinnow");
-  assert.throws(() => whoAsks("someone"), /Sign in to OpenRouter/);
-  assert.throws(() => whoAsks("owner", { pass: "x".repeat(60) }), /run out/);
+test("the site's own key is for the owner's questions", async () => {
+  assert.deepEqual(await whoAsks("owner"), { uid: "owner", on: "bloomwinnow", key: "bw_test" });
+  await assert.rejects(whoAsks("owner", { pass: "x".repeat(60) }), /run out/);
+});
+
+test("a person's own key opens for them and nobody else", () => {
+  const sealed = sealOwnKey("someone", "bw_theirs", "words");
+  assert.equal(openOwnKey("someone", sealed, "words"), "bw_theirs");
+  for (const [uid, words] of [["another", "words"], ["someone", "other words"]]) assert.equal(openOwnKey(uid, sealed, words), null);
+  assert.equal(openOwnKey("someone", "nonsense", "words"), null);
 });
 
 test("a question and a picture on the subscriptions name no money", async () => {
-  const who = whoAsks("owner");
+  const who = await whoAsks("owner");
   assert.equal(await chatCompletion(who, [{ role: "user", content: "Hello" }], { level: 1 }), "Answered.");
   const { data, mime } = await imageGeneration(who, "a violin");
   assert.equal(mime, "image/png");

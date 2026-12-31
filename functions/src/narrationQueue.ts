@@ -21,10 +21,11 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { getFunctions } from "firebase-admin/functions";
 import * as admin from "firebase-admin";
-import { requireAllowedUser } from "./auth";
+import { requirePerson } from "./auth";
 import { narrate } from "./narration";
 import { getUserSettings } from "./openrouter";
 import { MODAL_SECRETS } from "./selfHosted";
+import { metered } from "./meter";
 import { AI_SECRETS } from "./who";
 
 const JOBS = "ttsJobs";
@@ -47,7 +48,7 @@ function jobRef(articleId: string) {
 export const enqueueNarration = onCall(
   { timeoutSeconds: 120, memory: "256MiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
     const { articleIds, voice: asked } = request.data as {
       articleIds?: string[];
       voice?: string;
@@ -116,7 +117,7 @@ export const enqueueNarration = onCall(
  */
 export const narrateArticle = onTaskDispatched(
   {
-    secrets: [...AI_SECRETS, ...MODAL_SECRETS],
+    secrets: MODAL_SECRETS,
     timeoutSeconds: 1800,
     memory: "2GiB",
     retryConfig: { maxAttempts: MAX_ATTEMPTS, minBackoffSeconds: 30 },
@@ -143,10 +144,10 @@ export const narrateArticle = onTaskDispatched(
     }, { merge: true });
 
     try {
-      const result = await narrate({
+      const result = await metered(uid, () => narrate({
         uid, articleId, level: "full", voice, ears: true,
         name: `${job?.enqueuedAt?.toMillis?.() ?? ""}`, round: attempts,
-      });
+      }));
       await ref.set({
         status: (result.made ? "done" : "skipped") as NarrationStatus,
         durationSec: result.durationSec,

@@ -39,6 +39,7 @@ export default function LengthControl({
       <button
         onClick={() => setOpen((o) => !o)}
         title="Summary length"
+        data-story="lengths"
         className="flex items-center gap-1 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-medium transition-all cursor-pointer
           bg-(--color-surface-dim) dark:bg-(--color-dark-surface)
           text-(--color-ink) dark:text-(--color-dark-ink)

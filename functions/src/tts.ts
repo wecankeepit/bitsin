@@ -1,16 +1,17 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { randomUUID } from "crypto";
-import { requireAllowedUser } from "./auth";
+import { requirePerson } from "./auth";
 import { listVoices as offered } from "./bloomwinnow";
 import { narrate } from "./narration";
 import { MODAL_SECRETS } from "./selfHosted";
-import { AI_SECRETS, whoAsks } from "./who";
+import { metered } from "./meter";
+import { AI_SECRETS, subscriptionsOf } from "./who";
 
 /** Reads one article aloud with a voice the reader picked. */
 export const generateTts = onCall(
-  { secrets: [...AI_SECRETS, ...MODAL_SECRETS], timeoutSeconds: 1800, memory: "2GiB" },
+  { secrets: MODAL_SECRETS, timeoutSeconds: 1800, memory: "2GiB" },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
+    const uid = await requirePerson(request.auth);
     const { articleId, level, force, voice } = request.data as {
       articleId: string;
       level: string;
@@ -19,7 +20,7 @@ export const generateTts = onCall(
     };
     if (!articleId || !level) throw new HttpsError("invalid-argument", "articleId and level are required.");
     try {
-      return await narrate({ uid, articleId, level, voice, force, name: randomUUID() });
+      return await metered(uid, () => narrate({ uid, articleId, level, voice, force, name: randomUUID() }));
     } catch (err) {
       console.error(`generateTts: ${articleId}/${level}:`, err);
       if (err instanceof HttpsError) throw err;
@@ -32,7 +33,8 @@ export const generateTts = onCall(
 export const listVoices = onCall(
   { secrets: AI_SECRETS, timeoutSeconds: 30 },
   async (request) => {
-    const uid = await requireAllowedUser(request.auth);
-    return { voices: await offered(whoAsks(uid).key) };
+    const uid = await requirePerson(request.auth);
+    const who = await subscriptionsOf(uid);
+    return { voices: who ? await offered(who.key) : [] };
   },
 );

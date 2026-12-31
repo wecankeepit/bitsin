@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import type { SummaryLevel } from "../types";
 import { getCachedAudio, createBlobUrl, cacheAudioInBackground } from "../services/cache";
-import { correctTtsDuration } from "../services/api";
 import { useOnline } from "../hooks/useOnline";
 
 type TtsQuality = "fast" | "full" | null;
@@ -179,20 +178,6 @@ export default function AudioPlayer({
         audio.currentTime = savedPosition;
         setCurrentTime(savedPosition);
       }
-      // Correct stored duration if browser reports a significantly different value
-      if (audio.duration > 0 && isFinite(audio.duration) && activeQualityRef.current) {
-        const key = activeQualityRef.current === "fast"
-          ? `fast-${currentLevel}` : activeQualityRef.current === "full"
-          ? `full-${currentLevel}${fullKeySuffix}` : null;
-        if (key && knownAudioUrls) {
-          const stored = activeQualityRef.current === "fast"
-            ? knownAudioUrls.fast : knownAudioUrls.full;
-          if (stored) {
-            correctTtsDuration(articleId, key, audio.duration).catch(() => {});
-          }
-        }
-      }
-
       // Opportunistically save the streamed audio into IndexedDB so the
       // local-cache UI indicator matches user perception ("plays fast =
       // locally available"). Skip blob: URLs (already local) and only run
@@ -534,6 +519,7 @@ export default function AudioPlayer({
       </button>
 
       <button
+        data-story="listen"
         onClick={togglePlayPause}
         disabled={generating}
         className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full

@@ -20,6 +20,7 @@ import tempfile
 import time
 import base64
 import binascii
+import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,7 @@ import nh3
 import unicodedata
 
 import ai
+import people
 import cleanr_extract
 import ears_describe
 
@@ -56,25 +58,8 @@ ARCHIVE_SECRET = SecretParam("BITSIN_ARCHIVE_SECRET")
 ARCHIVE_URL = SecretParam("DRIVE_ARCHIVE_URL")
 
 
-def _require_allowed_user(req: https_fn.CallableRequest) -> str:
-    """Verify the caller is authenticated and in the allowedUsers collection."""
-    if not req.auth:
-        raise https_fn.HttpsError(
-            code=https_fn.FunctionsErrorCode.UNAUTHENTICATED,
-            message="Authentication required.",
-        )
-    doc = firestore.client().collection("allowedUsers").document(req.auth.uid).get()
-    if not doc.exists:
-        raise https_fn.HttpsError(
-            code=https_fn.FunctionsErrorCode.PERMISSION_DENIED,
-            message="Unauthorized user.",
-        )
-    return req.auth.uid
-
-
 def _require_own_article(uid: str, article: dict | None) -> None:
-    """Every article belongs to one person; the allowlist opens bitsin, not
-    anybody else's library (same rule as functions/src/auth.ts)."""
+    """Every article belongs to one person (same rule as functions/src/auth.ts)."""
     if not article or article.get("userId") != uid:
         raise https_fn.HttpsError(
             code=https_fn.FunctionsErrorCode.NOT_FOUND, message="Article not found")
@@ -111,7 +96,9 @@ def _list_drive_pdfs(service, folder_id: str, limit: int = MAX_PDFS):
             orderBy="createdTime desc",
             pageSize=per_page,
             pageToken=page_token,
-            fields="nextPageToken,files(id,name,createdTime,description)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+            fields="nextPageToken,files(id,name,createdTime,description,size)",
         ).execute()
         all_files.extend(resp.get("files", []))
         page_token = resp.get("nextPageToken")
@@ -158,6 +145,8 @@ def _page_pictures(pdf_bytes: bytes, start: int, end: int) -> list[bytes]:
 
 def _route_pipeline(who: ai.Who, pdf_bytes: bytes) -> str:
     """Show page 1 to a model to decide which extraction pipeline to use."""
+    if who.on == "none":
+        return PIPELINE_SIMPLE
     try:
         answer = ai.ask(who, _ROUTE_PROMPT, _page_pictures(pdf_bytes, 0, 1), level=1)
         return PIPELINE_DEEP if "COMPLEX" in answer.upper() else PIPELINE_SIMPLE
@@ -515,7 +504,8 @@ def _run_simple_pipeline(who: ai.Who, pdf_path: str, img_dir: str,
     md_text = _clean_markdown(md_text)
     if pdf_links:
         md_text = _inject_links(md_text, pdf_links)
-    md_text = _beautify_markdown(who, md_text)
+    if who.on != "none":
+        md_text = _beautify_markdown(who, md_text)
 
     return md_text, kept_images
 
@@ -986,6 +976,8 @@ def _extract_source_url(who: ai.Who, md_text: str, drive_file_name: str) -> str:
         return ""
 
     domain = name_match.group(1)
+    if who.on == "none":
+        return "https://" + domain
     title_hint = name_match.group(2).replace("-", " ")
 
     try:
@@ -1007,7 +999,18 @@ def _extract_source_url(who: ai.Who, md_text: str, drive_file_name: str) -> str:
 # Core: process a single PDF
 # ---------------------------------------------------------------------------
 
+def _named(pdf_bytes: bytes, file_name: str) -> str:
+    """A title without AI: the one the PDF carries, else its file's name."""
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        own = " ".join((doc.metadata.get("title") or "").split())
+    if len(own) > 3 and not re.match(r"(?i)(untitled|microsoft word|.*\.(docx?|pdf|indd|tex|dvi)$)", own):
+        return own[:300]
+    return re.sub(r"(?i)\.pdf$", "", file_name)
+
+
 def _drudge_headline(who: ai.Who, title: str) -> str:
+    if who.on == "none":
+        return ""
     try:
         return ai.ask(who, (
                 "You are the editor of the Drudge Report. Given an article "
@@ -1091,7 +1094,7 @@ def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
         # --- Metadata: title + tags + date ---
         print(f"[process] Extracting metadata (title, tags, date)…")
         excerpt = full_text[:3000]
-        meta_text = ai.ask(who, (
+        meta_text = _named(pdf_bytes, drive_file_name) if who.on == "none" else ai.ask(who, (
                 "You are given the beginning of an article. Return exactly "
                 "three lines:\n"
                 "Line 1: The original headline/title of the article exactly "
@@ -1145,6 +1148,7 @@ def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
             dup = (
                 db.collection("articles")
                 .where("driveFileId", "==", drive_file_id)
+                .where("userId", "==", who.uid)
                 .limit(1)
                 .get()
             )
@@ -1189,6 +1193,9 @@ def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
             "driveFileName": drive_file_name,
             "pipeline": pipeline,
             "userId": who.uid,
+            **({} if people.of_the_house(who.uid) else {
+                "guest": True, "bytes": len(pdf_bytes) + 2 * len(full_html)}),
+            **({"unlabelled": True} if who.on == "none" else {}),  # the page asks free AI for a title and tags
             "spineReady": spine_ready,
             # cleanr ears artifact not built yet; generateEars (Node) fills it in.
             "earsStatus": "pending" if spine_ready else "unavailable",
@@ -1196,7 +1203,7 @@ def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
         if hear_html:
             doc_data["hearHtml"] = hear_html
             doc_data["hearText"] = _html_to_text(hear_html)
-        if overrides:
+        if overrides or existing_article_id:
             doc_data["status"] = "ready"
             doc_data["ingestError"] = firestore.DELETE_FIELD
 
@@ -1232,31 +1239,40 @@ def _process_pdf(pdf_bytes: bytes, drive_file_id: str,
 # Shared sync logic
 # ---------------------------------------------------------------------------
 
-def _get_existing_drive_ids_fast() -> set:
-    """Fetch only driveFileId field from all articles (minimal read)."""
+def _get_existing_drive_ids_fast(uid: str) -> set:
+    """Fetch only driveFileId field from a person's articles (minimal read)."""
     db = firestore.client()
-    docs = db.collection("articles").select(["driveFileId"]).stream()
+    docs = db.collection("articles").where(
+        filter=FieldFilter("userId", "==", uid)).select(["driveFileId"]).stream()
     return {d.to_dict().get("driveFileId") for d in docs} - {None, ""}
 
 
 MAX_SYNC_FAILURES = 3  # skip a file after this many consecutive failures
 
 
-def _get_sync_failures() -> dict[str, int]:
-    """Return {driveFileId: failCount} for files that have failed processing."""
-    db = firestore.client()
-    docs = db.collection("syncFailures").stream()
-    return {d.id: d.to_dict().get("count", 0) for d in docs}
+def _failure_ref(uid: str, drive_file_id: str):
+    """The record of a file that was tried, or that its reader deleted here. The owner's are named by the file alone."""
+    name = drive_file_id if uid == ai.OWNER_UID.value.strip() else f"{uid}_{drive_file_id}"
+    return firestore.client().collection("syncFailures").document(name)
+
+
+def _failures_of(uid: str) -> dict[str, dict]:
+    """{driveFileId: record} for one person's files."""
+    records = firestore.client().collection("syncFailures")
+    theirs = records if uid == ai.OWNER_UID.value.strip() else records.where(filter=FieldFilter("uid", "==", uid))
+    found = [(d.id, d.to_dict()) for d in theirs.stream()]
+    # What its reader deleted here is recorded beside a failure of the same file and counts for more.
+    return {had.get("fileId") or name: had for name, had in sorted(found, key=lambda one: one[1].get("count", 0))
+            if had.get("uid", uid) == uid}
 
 
 SYNC_BUSY = timedelta(minutes=31)  # longer than any sync function lives
 
 
-def _claim_file(drive_file_id: str, file_name: str) -> int:
+def _claim_file(uid: str, drive_file_id: str, file_name: str) -> int:
     """Counts a try and holds the file, so that a sync that starts meanwhile leaves it alone. 0: not to be tried now.
     The count is written first, so a try that ends the whole function still counts."""
-    db = firestore.client()
-    ref = db.collection("syncFailures").document(drive_file_id)
+    ref = _failure_ref(uid, drive_file_id)
     now = datetime.now(timezone.utc)
 
     @firestore.transactional
@@ -1266,6 +1282,8 @@ def _claim_file(drive_file_id: str, file_name: str) -> int:
         if count >= MAX_SYNC_FAILURES or (had.get("busyUntil") or now) > now:
             return 0
         transaction.set(ref, {
+            "uid": uid,
+            "fileId": drive_file_id,
             "count": count + 1,
             "fileName": file_name,
             "lastError": "in_progress (possible OOM)",
@@ -1274,47 +1292,120 @@ def _claim_file(drive_file_id: str, file_name: str) -> int:
         }, merge=True)
         return count + 1
 
-    return claim(db.transaction())
+    return claim(firestore.client().transaction())
 
 
-def _explain_sync_failure(drive_file_id: str, error: str):
+def _explain_sync_failure(uid: str, drive_file_id: str, error: str):
     """What went wrong with the try that _claim_file counted."""
-    firestore.client().collection("syncFailures").document(drive_file_id).update(
-        {"lastError": error[:500], "busyUntil": firestore.DELETE_FIELD})
+    _failure_ref(uid, drive_file_id).update(
+        {"lastError": error[:500], "busyUntil": firestore.DELETE_FIELD, "queuedUntil": firestore.DELETE_FIELD})
 
 
-def _forget_attempt(drive_file_id: str, count: int):
+def _forget_attempt(uid: str, drive_file_id: str, count: int):
     """Takes back the try that _claim_file counted."""
-    firestore.client().collection("syncFailures").document(drive_file_id).update(
-        {"count": count - 1, "busyUntil": firestore.DELETE_FIELD})
+    _failure_ref(uid, drive_file_id).update(
+        {"count": count - 1, "busyUntil": firestore.DELETE_FIELD, "queuedUntil": firestore.DELETE_FIELD})
 
 
-def _clear_sync_failure(drive_file_id: str):
+def _clear_sync_failure(uid: str, drive_file_id: str):
     """Remove failure record after successful processing."""
-    db = firestore.client()
-    db.collection("syncFailures").document(drive_file_id).delete()
+    _failure_ref(uid, drive_file_id).delete()
 
 
-def _asked_again(service, listed: set) -> list[dict]:
+def _asked_again(service, failures: dict[str, dict], listed: set) -> list[dict]:
     """Files to try whatever their age: those with { retry: true } in syncFailures. The listing shows only the newest."""
     files = []
-    for doc in firestore.client().collection("syncFailures").where(
-            filter=FieldFilter("retry", "==", True)).stream():
-        if doc.id in listed or (doc.to_dict() or {}).get("count", 0) >= MAX_SYNC_FAILURES:
+    for file_id, record in failures.items():
+        if not record.get("retry") or file_id in listed or record.get("count", 0) >= MAX_SYNC_FAILURES:
             continue
         try:
-            f = service.files().get(fileId=doc.id, fields="id,name,createdTime,description,trashed").execute()
+            f = service.files().get(fileId=file_id, fields="id,name,createdTime,description,size,trashed").execute()
         except Exception as e:
-            print(f"[sync] {doc.id} was asked for again but can't be read: {e}")
+            print(f"[sync] {file_id} was asked for again but can't be read: {e}")
             continue
         if not f.pop("trashed", False):
             files.append(f)
     return files
 
 
-def _drive_folder(uid: str) -> str:
+DRIVE_ACCOUNT = "your-project-id@appspot.gserviceaccount.com"  # a folder is shared with this address
+
+
+def _drive_folder(drive, uid: str) -> str:
+    """The folder watched for this person. Whether it is theirs is checked each time: a folder can change hands."""
     saved = firestore.client().collection("settings").document(uid).get().to_dict() or {}
-    return saved.get("driveFolderId") or DRIVE_FOLDER_ID.value.strip()
+    if uid == ai.OWNER_UID.value.strip():
+        return saved.get("driveFolderId") or DRIVE_FOLDER_ID.value.strip()
+    folder = saved.get("driveFolderId") or ""
+    if not folder:
+        raise people.refuse(people.Code.FAILED_PRECONDITION, "Choose a Google Drive folder in Settings first.")
+    try:
+        people.folder_of(drive, uid, folder, ai.OPENROUTER_SEAL.value.strip(), DRIVE_ACCOUNT)
+    except people.NotTheirs as e:
+        raise people.refuse(people.Code.FAILED_PRECONDITION, str(e)) from e
+    return folder
+
+
+def _new_files(drive, uid: str, scan_limit: int, unless_seen: bool = False) -> list[dict]:
+    """The PDFs in a person's folder that aren't in their library, newest first.
+
+    With `unless_seen` a folder that holds what it held when nothing in it was new is
+    left alone: finding out what is new reads every article of the library, and every
+    five minutes that costs more than all the rest of bitsin.
+    """
+    files = _list_drive_pdfs(drive, _drive_folder(drive, uid), limit=scan_limit)
+    print(f"[sync] Drive returned {len(files)} PDF(s)")
+    seen = firestore.client().collection("driveSeen").document(uid)
+    holds = hashlib.sha256("|".join(sorted(f["id"] for f in files)).encode()).hexdigest()
+    if unless_seen and (seen.get().to_dict() or {}).get("holds") == holds and not any(
+            (d.to_dict() or {}).get("count", 0) < MAX_SYNC_FAILURES
+            for d in firestore.client().collection("syncFailures").where(
+                filter=FieldFilter("retry", "==", True)).stream()):
+        return []
+    failures = _failures_of(uid)
+    files += _asked_again(drive, failures, {f["id"] for f in files})
+    existing = _get_existing_drive_ids_fast(uid)
+    print(f"[sync] Already ingested: {len(existing)} articles")
+    blocked = {fid for fid, had in failures.items() if had.get("count", 0) >= MAX_SYNC_FAILURES}
+    if blocked:
+        print(f"[sync] Skipping {len(blocked)} file(s) with >= {MAX_SYNC_FAILURES} failures")
+    now = datetime.now(timezone.utc)
+    waiting = {fid for fid, had in failures.items() if (had.get("queuedUntil") or now) > now}
+    new = [f for f in files
+           if f["id"] not in existing and f["id"] not in blocked
+           and not (f.get("description") or "").startswith(ARCHIVE_MARKER)]
+    if not new:
+        seen.set({"holds": holds, "at": firestore.SERVER_TIMESTAMP})
+    return [f for f in new if f["id"] not in waiting]
+
+
+def _import_file(drive, who: ai.Who, f: dict, count: int) -> dict:
+    """Reads one claimed file into the library, and settles its record."""
+    uid = who.uid
+    try:
+        size = int(f.get("size") or 0)
+        if not people.of_the_house(uid):
+            if size > people.MAX_PDF:
+                raise ai.NoAnswer("This PDF is over 20 MB, which is the most.")
+            full = people.no_room(uid, size)
+            if full:
+                raise ai.Unavailable(full)
+        with people.metered(uid):
+            result = _process_pdf(
+                _download_pdf(drive, f["id"]), f["id"], f["name"],
+                drive_created_time=f.get("createdTime", ""), who=who)
+        _clear_sync_failure(uid, f["id"])
+        return result
+    except https_fn.HttpsError as e:
+        if isinstance(e, ai.Unavailable) or e.code == people.Code.RESOURCE_EXHAUSTED:
+            # Not this file's fault: it keeps its count, and the next sync tries again.
+            _forget_attempt(uid, f["id"], count)
+        else:
+            _explain_sync_failure(uid, f["id"], str(e))
+        raise
+    except Exception as e:
+        _explain_sync_failure(uid, f["id"], str(e))
+        raise
 
 
 SYNC_START_S = 15 * 60  # no further file is begun after this: the function ends at 30 minutes
@@ -1326,27 +1417,9 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
     max_new: cap on how many new PDFs to process (0 = all found).
     who: owns the created articles, and whose AI reads them.
     """
-    folder_id = _drive_folder(who.uid)
-    print(f"[sync] Starting sync for folder: {folder_id!r}  "
-          f"scan_limit={scan_limit}  max_new={max_new}")
-
+    print(f"[sync] Starting sync  scan_limit={scan_limit}  max_new={max_new}")
     drive = _get_drive_service()
-
-    files = _list_drive_pdfs(drive, folder_id, limit=scan_limit)
-    print(f"[sync] Drive returned {len(files)} PDF(s)")
-    files += _asked_again(drive, {f["id"] for f in files})
-
-    existing = _get_existing_drive_ids_fast()
-    print(f"[sync] Already ingested: {len(existing)} articles")
-
-    failures = _get_sync_failures()
-    blocked = {fid for fid, cnt in failures.items() if cnt >= MAX_SYNC_FAILURES}
-    if blocked:
-        print(f"[sync] Skipping {len(blocked)} file(s) with >= {MAX_SYNC_FAILURES} failures")
-
-    new_files = [f for f in files
-                 if f["id"] not in existing and f["id"] not in blocked
-                 and not (f.get("description") or "").startswith(ARCHIVE_MARKER)]
+    new_files = _new_files(drive, who.uid, scan_limit)
     total_new = len(new_files)
     if max_new > 0:
         new_files = new_files[:max_new]
@@ -1364,33 +1437,22 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
         if time.monotonic() - begun > SYNC_START_S:
             break
         print(f"[sync] Processing {i+1}/{len(new_files)}: {f['name'][:70]}")
-        cnt = _claim_file(f["id"], f["name"])
+        cnt = _claim_file(who.uid, f["id"], f["name"])
         if not cnt:
             print("[sync] Another sync is reading it")
             continue
         if next(firestore.client().collection("articles").where(
-                filter=FieldFilter("driveFileId", "==", f["id"])).limit(1).stream(), None):
-            _clear_sync_failure(f["id"])  # another sync finished it since this one looked
+                filter=FieldFilter("driveFileId", "==", f["id"])).where(
+                filter=FieldFilter("userId", "==", who.uid)).limit(1).stream(), None):
+            _clear_sync_failure(who.uid, f["id"])  # another sync finished it since this one looked
             continue
         try:
-            pdf_bytes = _download_pdf(drive, f["id"])
-            result = _process_pdf(
-                pdf_bytes, f["id"], f["name"],
-                drive_created_time=f.get("createdTime", ""),
-                who=who,
-            )
-            added.append(result)
-            _clear_sync_failure(f["id"])
-        except ai.Unavailable as e:
-            # Not this file's fault: it keeps its count, and the next sync tries again.
-            _forget_attempt(f["id"], cnt)
-            errors.append({"fileName": f["name"], "error": str(e)})
-            print(f"[sync] Stopped, no AI can answer: {e}")
-            break
+            added.append(_import_file(drive, who, f, cnt))
         except Exception as e:
-            _explain_sync_failure(f["id"], str(e))
-            errors.append({"fileName": f["name"], "error": str(e),
-                           "failCount": cnt})
+            errors.append({"fileName": f["name"], "error": str(e), "failCount": cnt})
+            if isinstance(e, ai.Unavailable) or getattr(e, "code", None) == people.Code.RESOURCE_EXHAUSTED:
+                print(f"[sync] Stopped: {e}")
+                break
             print(f"[sync] ✗ Failed ({cnt}/{MAX_SYNC_FAILURES}): "
                   f"{f['name'][:60]} — {e}")
 
@@ -1412,12 +1474,11 @@ def _sync_impl(who: ai.Who, scan_limit: int = MAX_PDFS, max_new: int = 0) -> dic
     secrets=[*ai.SECRETS, DRIVE_FOLDER_ID],
     memory=options.MemoryOption.GB_2,
     timeout_sec=1800,
-    min_instances=1,
     service_account="your-project-id@appspot.gserviceaccount.com",
 )
 def sync_drive(req: https_fn.CallableRequest) -> dict:
     """On-demand sync triggered by the frontend Update button."""
-    uid = _require_allowed_user(req)
+    uid = people.require_person(req)
     return _sync_impl(ai.who_asks(uid, req.data), scan_limit=500, max_new=10)
 
 
@@ -1429,23 +1490,113 @@ def sync_drive(req: https_fn.CallableRequest) -> dict:
 )
 def bulk_sync(req: https_fn.CallableRequest) -> dict:
     """Bulk import: scans more Drive files, processes up to batch_size new ones."""
-    uid = _require_allowed_user(req)
+    uid = people.require_person(req)
     data = req.data or {}
     scan_limit = min(int(data.get("scanLimit", 500)), 3500)
     batch_size = min(int(data.get("batchSize", 25)), 50)
     return _sync_impl(ai.who_asks(uid, data), scan_limit=scan_limit, max_new=batch_size)
 
 
+@https_fn.on_call(
+    secrets=ai.SECRETS,
+    memory=options.MemoryOption.MB_512,
+    timeout_sec=60,
+    service_account=DRIVE_ACCOUNT,
+)
+def set_drive_folder(req: https_fn.CallableRequest) -> dict:
+    """Which Drive folder is watched for the caller. Empty: none (for the owner, the one set up here)."""
+    uid = people.require_person(req)
+    said = str((req.data or {}).get("folder") or "")
+    settings = firestore.client().collection("settings").document(uid)
+    if not said.strip():
+        settings.set({"driveFolderId": firestore.DELETE_FIELD, "driveFolderName": firestore.DELETE_FIELD,
+                      "driveWatch": firestore.DELETE_FIELD, "driveProblem": firestore.DELETE_FIELD}, merge=True)
+        return {"folderId": "", "name": "", "found": 0}
+    folder = people.folder_id(said)
+    if not folder:
+        raise people.refuse(people.Code.INVALID_ARGUMENT,
+                            "That is not the address of a Google Drive folder. Open the folder and copy the address of the page.")
+    drive = _get_drive_service()
+    try:
+        name = people.folder_of(drive, uid, folder, ai.OPENROUTER_SEAL.value.strip(), DRIVE_ACCOUNT)
+    except people.NotTheirs as e:
+        raise people.refuse(people.Code.FAILED_PRECONDITION, str(e)) from e
+    found = len(_list_drive_pdfs(drive, folder, limit=people.ARTICLES))
+    settings.set({"driveFolderId": folder, "driveFolderName": name, "driveProblem": firestore.DELETE_FIELD,
+                  "driveWatch": True}, merge=True)
+    return {"folderId": folder, "name": name, "found": found}
+
+
+NEW_AT_ONCE = 5  # for one person, each time their folder is looked at
+QUEUED = timedelta(hours=3)
+
+
 @scheduler_fn.on_schedule(
     schedule="every 5 minutes",
     secrets=[*ai.SECRETS, DRIVE_FOLDER_ID],
+    memory=options.MemoryOption.MB_512,
+    timeout_sec=280,
+    max_instances=1,
+    service_account=DRIVE_ACCOUNT,
+)
+def watch_folders(event: scheduler_fn.ScheduledEvent) -> None:
+    """Looks in everybody's folder and hands what is new to importDropped, so that nobody waits for another's papers."""
+    db = firestore.client()
+    watched = {OWNER_UID.value.strip()}
+    if (db.document("config/visitors").get().to_dict() or {}).get("closed") is not True:
+        watched |= {d.id for d in db.collection("settings").where(
+            filter=FieldFilter("driveWatch", "==", True)).select([]).stream()}
+    drive, queue = _get_drive_service(), fb_functions.task_queue("importDropped")
+    until = time.monotonic() + 240
+    # Another order each time, so that whoever comes last when time runs out isn't always the same.
+    for uid in sorted(watched, key=lambda u: hash((u, int(time.time())))):
+        if time.monotonic() > until:
+            break
+        settings = db.collection("settings").document(uid)
+        try:
+            why = people.no_time_left(uid)
+            for f in [] if why else _new_files(drive, uid, 500, unless_seen=True)[:NEW_AT_ONCE]:
+                _failure_ref(uid, f["id"]).set({"uid": uid, "fileId": f["id"], "fileName": f["name"],
+                                                "queuedUntil": datetime.now(timezone.utc) + QUEUED}, merge=True)
+                queue.enqueue({"data": {"uid": uid, "fileId": f["id"]}})
+            settings.set({"driveProblem": why or firestore.DELETE_FIELD}, merge=True)
+        except https_fn.HttpsError as e:
+            print(f"[watch] {uid}: {e.message}")
+            settings.set({"driveProblem": e.message}, merge=True)
+        except Exception as e:  # noqa: BLE001 - one person's folder never stops the others'
+            print(f"[watch] {uid}: {type(e).__name__}: {e}")
+
+
+@tasks_fn.on_task_dispatched(
+    retry_config=options.RetryConfig(max_attempts=1),
+    rate_limits=options.RateLimits(max_concurrent_dispatches=2),
+    secrets=[*ai.SECRETS, DRIVE_FOLDER_ID],
     memory=options.MemoryOption.GB_2,
     timeout_sec=1800,
-    service_account="your-project-id@appspot.gserviceaccount.com",
+    service_account=DRIVE_ACCOUNT,
 )
-def sync_drive_scheduled(event: scheduler_fn.ScheduledEvent) -> None:
-    """Automatic polling sync running every 5 minutes."""
-    _sync_impl(ai.who_asks(OWNER_UID.value.strip()), scan_limit=500, max_new=5)
+def importDropped(req: tasks_fn.CallableRequest) -> None:
+    """One new file from somebody's folder."""
+    uid, file_id = ((req.data or {}).get(k, "") for k in ("uid", "fileId"))
+    drive = _get_drive_service()
+    try:
+        folder = _drive_folder(drive, uid)
+        f = drive.files().get(fileId=file_id, supportsAllDrives=True,
+                              fields="id,name,createdTime,size,parents,trashed").execute()
+    except Exception as e:  # noqa: BLE001
+        print(f"[import] {uid}/{file_id} can't be read now: {e}")
+        return
+    moved = uid != OWNER_UID.value.strip() and folder not in (f.get("parents") or [])
+    if f.get("trashed") or moved or file_id in _get_existing_drive_ids_fast(uid):
+        _clear_sync_failure(uid, file_id)
+        return
+    count = _claim_file(uid, file_id, f["name"])
+    if not count:
+        return
+    try:
+        _import_file(drive, ai.who_asks(uid), f, count)
+    except Exception as e:  # noqa: BLE001 - the record says why, and the next look tries again
+        print(f"[import] ✗ {uid}/{file_id}: {e}")
 
 
 @https_fn.on_call(
@@ -1460,7 +1611,7 @@ def describe_ears(req: https_fn.CallableRequest) -> dict:
     the cleanr main text, and overwrite hearHtml/earText with the described
     version (its audio + sync regenerate on next pre-process/playback)."""
     import json
-    uid = _require_allowed_user(req)
+    uid = people.require_person(req)
     article_id = (req.data or {}).get("articleId", "")
     if not article_id:
         raise https_fn.HttpsError(
@@ -1469,6 +1620,8 @@ def describe_ears(req: https_fn.CallableRequest) -> dict:
         )
 
     who = ai.who_asks(uid, req.data)
+    if who.on == "none":
+        raise ai.NoAnswer("This needs an AI account of yours. Add one in Settings, under \"Who answers\".")
     db = firestore.client()
     doc_ref = db.collection("articles").document(article_id)
     snap = doc_ref.get()
@@ -1571,7 +1724,7 @@ def describe_ears(req: https_fn.CallableRequest) -> dict:
 )
 def reprocess_article(req: https_fn.CallableRequest) -> dict:
     """Re-run PDF processing for an existing article, overwriting in-place."""
-    uid = _require_allowed_user(req)
+    uid = people.require_person(req)
     article_id = (req.data or {}).get("articleId", "")
     if not article_id:
         raise https_fn.HttpsError(
@@ -1595,6 +1748,9 @@ def reprocess_article(req: https_fn.CallableRequest) -> dict:
     bucket = storage.bucket()
     meta = article.get("ingestMeta") or {}
 
+    if article.get("addedBy") == "hand" and not drive_file_name:
+        return {"articleId": article_id, "title": article.get("title", ""), "pipeline": "text"}
+
     if article.get("eyesSource") == "html":
         raw = bucket.blob(f"pdfs/{article_id}/reader.html").download_as_text()
         doc_ref.update(_reader_eyes(_build_reader_html(
@@ -1612,19 +1768,26 @@ def reprocess_article(req: https_fn.CallableRequest) -> dict:
         )
     pdf_bytes = pdf_blob.download_as_bytes()
 
-    result = _process_pdf(
-        pdf_bytes, drive_file_id, drive_file_name,
-        drive_created_time=article.get("uploadedAt", {}).isoformat()
-        if hasattr(article.get("uploadedAt"), "isoformat") else "",
-        who=ai.who_asks(uid, req.data),
-        existing_article_id=article_id,
-        overrides={
-            "sourceUrl": article.get("sourceUrl", ""),
-            "title": meta.get("title", ""),
-            "publishedAt": meta.get("publishedAt", ""),
-        } if article.get("ingestSource") == "onebrowser" else None,
-    )
-    return result
+    waiting = article.get("status") in ("processing", "failed")  # added by hand, and not read yet
+    own = article.get("ingestSource") == "onebrowser"
+    try:
+        with people.metered(uid):
+            return _process_pdf(
+                pdf_bytes, drive_file_id, drive_file_name,
+                drive_created_time=article.get("uploadedAt", {}).isoformat()
+                if hasattr(article.get("uploadedAt"), "isoformat") else "",
+                who=ai.who_asks(uid, req.data),
+                existing_article_id=article_id,
+                overrides={
+                    "sourceUrl": article.get("sourceUrl", ""),
+                    **({"title": meta.get("title", ""),
+                        "publishedAt": meta.get("publishedAt", "")} if own else {}),
+                } if own or article.get("addedBy") == "hand" else None,
+            )
+    except Exception as e:
+        if waiting:
+            doc_ref.update({"status": "failed", "ingestError": str(e)[:500]})
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1811,21 +1974,36 @@ def _ingest_status(data: dict) -> str:
     return "ready"
 
 
+def _who_saves(key: str) -> str:
+    """Whose library a key saves into; empty when it is nobody's."""
+    if not key:
+        return ""
+    if hmac.compare_digest(key.encode(), INGEST_SECRET.value.strip().encode()):
+        return OWNER_UID.value.strip()
+    if not re.fullmatch(r"bitsin_[\w-]{43}", key):
+        return ""
+    found = firestore.client().collection("keys").where(filter=FieldFilter(
+        "savingHash", "==", hashlib.sha256(key.encode()).hexdigest())).limit(1).get()
+    if not found:
+        return ""
+    closed = firestore.client().document("config/visitors").get().to_dict() or {}
+    return "" if closed.get("closed") is True and not people.of_the_house(found[0].id) else found[0].id
+
+
 @https_fn.on_request(
-    secrets=[INGEST_SECRET, OWNER_UID],
+    secrets=[*ai.SECRETS, INGEST_SECRET],
     memory=options.MemoryOption.MB_512,
     timeout_sec=120,
     service_account="your-project-id@appspot.gserviceaccount.com",
 )
 def ingest_external(req: https_fn.Request) -> https_fn.Response:
     """POST a reader-view PDF; returns the article id immediately and queues
-    processing. GET ?id=<id> reports processing status. Bearer-secret auth."""
-    supplied = (req.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-    if not supplied or not hmac.compare_digest(
-            supplied.encode(), INGEST_SECRET.value.strip().encode()):
+    processing. GET ?id=<id> reports processing status. The bearer key says whose
+    library it goes into: the site's secret is the owner's, and anybody else makes
+    a key of their own in Settings."""
+    uid = _who_saves((req.headers.get("Authorization") or "").removeprefix("Bearer ").strip())
+    if not uid:
         return _json({"error": "unauthorized"}, 401)
-
-    owner_uid = OWNER_UID.value.strip()
     db = firestore.client()
 
     if req.method == "GET":
@@ -1833,9 +2011,9 @@ def ingest_external(req: https_fn.Request) -> https_fn.Response:
         if not article_id:
             return _json({"error": "id is required"}, 400)
         snap = db.collection("articles").document(article_id).get()
-        if not snap.exists:
+        data = snap.to_dict() or {}
+        if data.get("userId") != uid:
             return _json({"error": "not found"}, 404)
-        data = snap.to_dict()
         body = {"status": _ingest_status(data)}
         if data.get("ingestError"):
             body["error"] = data["ingestError"]
@@ -1847,9 +2025,9 @@ def ingest_external(req: https_fn.Request) -> https_fn.Response:
     payload = req.get_json(silent=True) or {}
     reader_email = (payload.get("readerEmail") or "").strip().lower()
     if reader_email:
-        owner_email = (fb_auth.get_user(owner_uid).email or "").lower()
+        owner_email = (fb_auth.get_user(uid).email or "").lower()
         if reader_email != owner_email:
-            return _json({"error": "reader is not a bitsin user"}, 403)
+            return _json({"error": "this key belongs to another reader"}, 403)
 
     filename = (payload.get("filename") or "").replace("/", "-").strip()
     source_url = (payload.get("sourceUrl") or "").strip()
@@ -1879,10 +2057,16 @@ def ingest_external(req: https_fn.Request) -> https_fn.Response:
     if len(pdf_bytes) + sum(len(im["data"]) for im in images) > MAX_INGEST_BYTES:
         return _json({"error": "PDF and images exceed 20 MB"}, 413)
 
+    size = len(pdf_bytes) + sum(len(im["data"]) for im in images)
+    full = people.no_time_left(uid) or people.no_room(uid, size)
+    if full:
+        return _json({"error": full}, 429)
+
     norm_url = _normalize_source_url(source_url)
     candidates = list({norm_url, source_url})
     dup = (db.collection("articles")
-           .where("sourceUrl", "in", candidates).limit(1).get())
+           .where(filter=FieldFilter("userId", "==", uid))
+           .where(filter=FieldFilter("sourceUrl", "in", candidates)).limit(1).get())
     if dup and not _ingest_retryable(dup[0].to_dict()):
         return _json({"articleId": dup[0].id, "status": "exists",
                       "url": _article_url(dup[0].id)})
@@ -1951,7 +2135,9 @@ def ingest_external(req: https_fn.Request) -> https_fn.Response:
         "extrapolations": {"before": [], "after": []},
         "ttsLastPosition": {},
         "driveFileName": filename,
-        "userId": owner_uid,
+        "userId": uid,
+        **({} if people.of_the_house(uid) else {"guest": True, "bytes": size}),
+        **({"unlabelled": True} if ai.who_asks(uid).on == "none" else {}),
         "status": "processing",
         "ingestSource": "onebrowser",
         "ingestMeta": ingest_meta,
@@ -1981,7 +2167,9 @@ def ingest_external(req: https_fn.Request) -> https_fn.Response:
 def _enrich_reader_article(doc_ref, data: dict) -> None:
     """Reader-HTML articles are readable on arrival; tags and the drudge
     headline follow here. Best effort — reading never waits on them."""
-    who = ai.who_asks(OWNER_UID.value.strip())
+    who = ai.who_asks(data["userId"])
+    if who.on == "none":
+        return  # the page asks free AI for a title and tags
     update = {}
     try:
         tags_text = ai.ask(who, (
@@ -2000,16 +2188,20 @@ def _enrich_reader_article(doc_ref, data: dict) -> None:
         doc_ref.update(update)
 
 
-def _archive_to_drive(doc_ref, article_id: str, filename: str,
+def _archive_to_drive(doc_ref, uid: str, article_id: str, filename: str,
                       pdf_bytes: bytes, source_url: str) -> None:
-    """Best effort: copy the PDF into the PrinterFriendly folder through the
-    owner's Apps Script web app (scripts/drive-archive.gs) and link it."""
-    url = ARCHIVE_URL.value.strip()
-    if not url.startswith("https://"):
+    """Best effort: copy the PDF into a Drive folder of its reader's through their
+    own Apps Script web app (scripts/drive-archive.gs) and link it."""
+    if uid == OWNER_UID.value.strip():
+        url, secret = ARCHIVE_URL.value.strip(), ARCHIVE_SECRET.value.strip()
+    else:
+        own = ai.brought(uid, "archive")
+        url, secret = own.get("address", ""), own.get("secret", "")
+    if not url.startswith("https://script.google.com/"):
         return
     try:
         resp = httpx.post(url, json={
-            "secret": ARCHIVE_SECRET.value.strip(),
+            "secret": secret,
             "articleId": article_id,
             "filename": filename,
             "sourceUrl": source_url,
@@ -2046,11 +2238,12 @@ def processIngested(req: tasks_fn.CallableRequest) -> None:
         print(f"[ingest] {article_id} vanished before processing")
         return
     data = snap.to_dict()
+    uid = data["userId"]
     if data.get("eyesSource") == "html":
         _enrich_reader_article(doc_ref, data)
         pdf_bytes = storage.bucket().blob(
             f"pdfs/{article_id}/{data['driveFileName']}").download_as_bytes()
-        _archive_to_drive(doc_ref, article_id, data["driveFileName"], pdf_bytes,
+        _archive_to_drive(doc_ref, uid, article_id, data["driveFileName"], pdf_bytes,
                           data.get("sourceUrl", ""))
         return
     if data.get("status") != "processing":
@@ -2062,19 +2255,20 @@ def processIngested(req: tasks_fn.CallableRequest) -> None:
     try:
         pdf_bytes = storage.bucket().blob(
             f"pdfs/{article_id}/{filename}").download_as_bytes()
-        _process_pdf(
-            pdf_bytes, "", filename,
-            who=ai.who_asks(OWNER_UID.value.strip()),
-            existing_article_id=article_id,
-            overrides={
-                "sourceUrl": data.get("sourceUrl", ""),
-                "title": meta.get("title", ""),
-                "publishedAt": meta.get("publishedAt", ""),
-            },
-        )
+        with people.metered(uid):
+            _process_pdf(
+                pdf_bytes, "", filename,
+                who=ai.who_asks(uid),
+                existing_article_id=article_id,
+                overrides={
+                    "sourceUrl": data.get("sourceUrl", ""),
+                    "title": meta.get("title", ""),
+                    "publishedAt": meta.get("publishedAt", ""),
+                },
+            )
     except Exception as e:
         print(f"[ingest] ✗ {article_id}: {e}")
         doc_ref.update({"status": "failed", "ingestError": str(e)[:500]})
         return
-    _archive_to_drive(doc_ref, article_id, filename, pdf_bytes,
+    _archive_to_drive(doc_ref, uid, article_id, filename, pdf_bytes,
                       data.get("sourceUrl", ""))

@@ -2,11 +2,6 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    function isAllowedUser() {
-      return request.auth != null
-        && firestore.exists(/databases/(default)/documents/allowedUsers/$(request.auth.uid));
-    }
-
     // Article images and audio: anyone who has the address may open one file
     // (the player and shared articles use plain addresses with an unguessable
     // id), but nobody may list a folder, and the extracted text (spine.json)
@@ -18,16 +13,23 @@ service firebase.storage {
       allow get: if true;
     }
 
-    // The original PDFs are the owner's alone. Only the functions write here.
+    // The original PDFs are for the one whose article it is. Only the functions write here.
     match /pdfs/{articleId}/{file=**} {
-      allow get: if isAllowedUser()
+      allow get: if request.auth != null
         && firestore.get(/databases/(default)/documents/articles/$(articleId)).data.userId == request.auth.uid;
     }
 
-    // Per-user voice-skin assets (uploaded reference audio + cloned artifacts),
-    // for people on the allowlist: visitors have no voices and store no files.
-    match /users/{uid}/{allPaths=**} {
-      allow read, write: if isAllowedUser() && request.auth.uid == uid;
+    // Recordings to train a voice with: exactly those that grantRecordings
+    // (functions/src/voiceSkins.ts) has just let in, once each.
+    match /training/{uid}/{voiceId}/{n} {
+      function grant() {
+        return firestore.get(/databases/(default)/documents/grants/$(uid)).data;
+      }
+      allow create: if resource == null && request.auth != null && request.auth.uid == uid
+        && n.matches('[0-9]{1,3}')
+        && grant().voiceId == voiceId && grant().until > request.time
+        && int(n) < grant().sizes.size()
+        && request.resource.size == grant().sizes[int(n)];
     }
   }
 }

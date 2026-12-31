@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
-const { fetchPage } = require("../page");
+const { fetchPage, fetchPicture } = require("../page");
 
 const refused = /only open public web pages/;
 
@@ -19,7 +19,7 @@ async function serving(handler, work) {
   const { port } = server.address(), { checkUrl } = require("../wikiware/webpages");
   const check = (url) => { if (url.port !== String(port) || url.hostname !== "site.test") checkUrl(url); };
   const lookup = (_, options, done) => (options.all ? done(null, [{ address: "127.0.0.1", family: 4 }]) : done(null, "127.0.0.1", 4));
-  try { await work((path) => fetchPage(`http://site.test:${port}${path}`, { check, lookup })); } finally { server.closeAllConnections(); server.close(); }
+  try { await work((path, get = fetchPage) => get(`http://site.test:${port}${path}`, { check, lookup })); } finally { server.closeAllConnections(); server.close(); }
 }
 
 test("a page, a text and a PDF are told apart; redirects are checked again", () => serving((req, res) => {
@@ -44,3 +44,17 @@ test("a page, a text and a PDF are told apart; redirects are checked again", () 
   await assert.rejects(get("/round"), /elsewhere/);
   await assert.rejects(get("/gone"), /answered 403/);
 }));
+
+test("a picture comes with its kind; anything else, or one from a private address, doesn't", async () => {
+  await serving((req, res) => {
+    if (req.url === "/moved") { res.writeHead(302, { location: "/a.webp" }); return res.end(); }
+    if (req.url === "/inside") { res.writeHead(302, { location: "http://127.0.0.1/a.png" }); return res.end(); }
+    const type = { "/a.webp": "image/webp", "/big": "image/png" }[req.url] || "text/html";
+    res.writeHead(200, { "content-type": type });
+    res.end(req.url === "/big" ? Buffer.alloc(6 * 1024 * 1024) : "RIFF");
+  }, async (get) => {
+    assert.deepEqual(await get("/moved", fetchPicture), { type: "image/webp", body: Buffer.from("RIFF") });
+    for (const path of ["/page", "/inside", "/big"]) await assert.rejects(get(path, fetchPicture), /could not be fetched/, path);
+  });
+  await assert.rejects(fetchPicture("http://169.254.169.254/a.png"), /could not be fetched/);
+});

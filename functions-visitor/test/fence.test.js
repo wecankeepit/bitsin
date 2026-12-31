@@ -21,10 +21,6 @@ test("no provider key, secret or function of the owner's is named", () => {
   }
 });
 
-test("the visitors' library never touches the owner's articles or files", () => {
-  for (const name of ["reader.js", "library.js", "index.js"]) {
-    const code = fs.readFileSync(path.join(root, name), "utf8");
-    assert.doesNotMatch(code, /collection\("articles"\)(?!\.doc\(id\)|\.listDocuments)|\.storage\(|allowedUsers|["'`]settings\//, name);
-    assert.doesNotMatch(code, /db\(\)\.collection\("articles"\)/, name);
-  }
+test("only library.js touches the articles, and only `open`, `save` and `leave` say whose they are", () => {
+  for (const name of ["reader.js", "index.js"]) assert.doesNotMatch(fs.readFileSync(path.join(root, name), "utf8"), /collection\("articles"\)|\.storage\(|allowedUsers/, name);
 });

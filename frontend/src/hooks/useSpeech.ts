@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Block } from "./blocks";
 
+export interface Block { sentences: string[] }
 export interface Place { block: number; sentence: number }
 const synth: SpeechSynthesis | undefined = typeof window !== "undefined" ? window.speechSynthesis : undefined;
 export const canSpeak = !!synth && typeof SpeechSynthesisUtterance !== "undefined";

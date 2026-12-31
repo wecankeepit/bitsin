@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
-import { fetchArticles, fetchArticle, syncDrive, bulkSync, updateLastRead, clearLastRead, reprocessArticle, getSettings, enqueueNarration, subscribeNarrationJobs } from "../services/api";
+import { Link, useNavigate } from "react-router-dom";
+import { fetchArticles, fetchArticle, syncDrive, bulkSync, updateLastRead, clearLastRead, reprocessArticle, labelArticle, removeArticle, enqueueNarration, subscribeNarrationJobs } from "../services/api";
 import { NotNow, pictureInTurn } from "../services/pictures";
 import type { NarrationJob, NarrationStatus } from "../services/api";
 
@@ -8,6 +8,8 @@ import type { NarrationJob, NarrationStatus } from "../services/api";
 const TRACKED_KEY = "bitsin:narrationBatch";
 import { voiceSuffix, type Article } from "../types";
 import { useOnline } from "../hooks/useOnline";
+import { useSettings } from "../hooks/useSettings";
+import { own, useAccount } from "../box";
 import { fmtBytes } from "../services/cache";
 import {
   pinArticle,
@@ -17,7 +19,9 @@ import {
   estimatePinBytes,
   prefetchRecentArticleTexts,
 } from "../services/offline";
+import AddBox from "./AddBox";
 import ConfirmModal from "./ConfirmModal";
+import { AiLine, FIELD, LINE, MUTED, Problem } from "./ui";
 
 type SortField = "title" | "source" | "published" | "uploaded" | "lastread";
 type SortDir = "asc" | "desc";
@@ -135,12 +139,21 @@ export default function ArticleList() {
 
   // The voice picked in Settings; without one the browser reads with its own and there is no audio to make. The green dot shows
   // articles whose audio in that voice is ready, or, with none picked, those with audio from before.
-  const [narrator, setNarrator] = useState("");
+  const settings = useSettings();
+  const narrator = settings?.narrator || "";
   const narrationOf = useCallback(
     (a: Article) => (narrator ? a.ttsFiles?.[`full-full${voiceSuffix(narrator)}`] : a.ttsFiles?.["full-full"] || a.ttsFiles?.["gemini-full"]),
     [narrator],
   );
-  useEffect(() => { getSettings().then((s) => setNarrator(s.narrator)).catch(() => {}); }, []);
+  // The one who runs the site has a folder that was set up with it.
+  const hasFolder = !!settings && (!!settings.driveFolderId || settings.subscriptions === "site");
+  const account = useAccount();
+  // Pictures nobody asked for are drawn on a subscription only; anywhere else each one costs its reader something.
+  const drawsByItself = !!settings?.subscriptions && !account.on;
+
+  const [find, setFind] = useState("");
+  const [going, setGoing] = useState<Article[]>([]);
+  const [problem, setProblem] = useState("");
 
   // --- Trip mode (offline pinning) --------------------------------------
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set());
@@ -495,8 +508,10 @@ export default function ArticleList() {
       list = list.filter((a) => (readFilter === "read" ? !!a.lastReadAt : !a.lastReadAt));
     }
     if (offlineOnly) list = list.filter((a) => pinnedIds.has(a.id));
+    const wanted = find.trim().toLowerCase();
+    if (wanted) list = list.filter((a) => `${a.title} ${a.tags.join(" ")} ${domainOf(a.sourceUrl)} ${a.fullText.slice(0, 300)}`.toLowerCase().includes(wanted));
     return list;
-  }, [articles, readFilter, offlineOnly, pinnedIds]);
+  }, [articles, readFilter, offlineOnly, pinnedIds, find]);
 
   const sorted = useMemo(
     () => sortArticles(filtered, sortCriteria),
@@ -514,7 +529,7 @@ export default function ArticleList() {
   // Any change to what's in the list, or its order, starts the window over.
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [readFilter, offlineOnly, sortCriteria]);
+  }, [readFilter, offlineOnly, sortCriteria, find]);
 
   const visible = useMemo(
     () => sorted.slice(0, visibleCount),
@@ -588,8 +603,8 @@ export default function ArticleList() {
   // Only generate images for cards actually rendered. This used to fire one
   // callable per article on every list load — 500+ of them.
   useEffect(() => {
-    for (const article of visible) triggerImageGeneration(article);
-  }, [visible, triggerImageGeneration]);
+    if (drawsByItself) for (const article of visible) if (!article.status || article.status === "ready") triggerImageGeneration(article);
+  }, [visible, triggerImageGeneration, drawsByItself]);
 
   useEffect(() => {
     fetchArticles()
@@ -597,6 +612,50 @@ export default function ArticleList() {
       .catch(console.error)
       .finally(() => setLoading(false));
   }, []);
+
+  /** Shows one article as it is now. */
+  const show = useCallback(async (id: string) => {
+    const fresh = await fetchArticle(id);
+    if (fresh) setArticles((prev) => (prev.some((a) => a.id === id) ? prev.map((a) => (a.id === id ? fresh : a)) : [fresh, ...prev]));
+    return fresh;
+  }, []);
+
+  // PDFs are read one after the other. The title and tags come last and quietly: without them an article keeps the name it came with.
+  const reading = useRef<Promise<unknown>>(Promise.resolve());
+  const handleAdded = useCallback((id: string, unread: boolean) => {
+    setProblem("");
+    setReadFilter((f) => (f === "read" ? "all" : f));
+    const shown = show(id);
+    const work = async () => {
+      let article = await shown;
+      if (unread) {
+        try { await reprocessArticle(id); } catch (err) { setProblem(`The PDF couldn’t be read: ${err instanceof Error ? err.message : "try again later."}`); }
+        article = await show(id);
+      }
+      if (!article?.unlabelled || (own().plans && !own().ready)) return;
+      await labelArticle(id).then(() => show(id), (err) => console.info("No title from the AI:", err.message));
+    };
+    if (unread) reading.current = reading.current.then(work).catch(console.error);
+    else void work().catch(console.error);
+  }, [show]);
+
+  const handleDelete = async () => {
+    const list = going;
+    setGoing([]);
+    setProblem("");
+    for (const { id } of list) {
+      try {
+        await removeArticle(id);
+        setArticles((prev) => prev.filter((a) => a.id !== id));
+        setSelected((prev) => { const next = new Set(prev); next.delete(id); return next; });
+        await unpinArticleAll(id).catch(() => {});
+      } catch (err) {
+        setProblem(err instanceof Error ? err.message : "That did not work. Try again.");
+        break;
+      }
+    }
+    refreshPins();
+  };
 
   // Warm the Firestore cache with recent article text so unpinned articles
   // stay readable offline. Idle-deferred so it never competes with first
@@ -642,8 +701,7 @@ export default function ArticleList() {
       setTimeout(() => setSyncStatus(null), 8000);
     } catch (err) {
       console.error("Sync failed:", err);
-      setSyncStatus("Sync failed — check console");
-      setTimeout(() => setSyncStatus(null), 8000);
+      setSyncStatus(`The folder could not be read: ${err instanceof Error ? err.message : "try again later."}`);
     } finally {
       setSyncing(false);
     }
@@ -714,7 +772,7 @@ export default function ArticleList() {
   return (
     <div className="page-container" style={{ paddingTop: "1.5rem", paddingBottom: "2rem" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", marginBottom: "1rem", flexWrap: "wrap" }}>
-        <h2 className="font-sans font-bold" style={{ fontSize: "1.25rem" }}>Reading List</h2>
+        <h2 data-story="library" className="font-sans font-bold" style={{ fontSize: "1.25rem" }}>Reading List</h2>
         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
           <button
             onClick={() => setReadFilter((p) => FILTER_CYCLE[(FILTER_CYCLE.indexOf(p) + 1) % FILTER_CYCLE.length])}
@@ -745,6 +803,7 @@ export default function ArticleList() {
             Sort
           </button>
           <button
+            data-story="offline"
             onClick={() => setOfflineOnly((p) => {
               // "Show me what's on this device" should mean exactly that. Left
               // composed with the default Unread filter, a pinned article you
@@ -762,6 +821,7 @@ export default function ArticleList() {
           >
             ▣ {pinnedIds.size > 0 ? `On device (${pinnedIds.size})` : "On device"}
           </button>
+          {hasFolder && <>
           <button
             onClick={handleSync}
             disabled={syncing || !online}
@@ -778,6 +838,7 @@ export default function ArticleList() {
           >
             Backfill 100
           </button>
+          </>}
           {selected.size > 0 && (
             <>
               <button
@@ -826,10 +887,27 @@ export default function ArticleList() {
               >
                 Reprocess ({selected.size})
               </button>
+              <button
+                onClick={() => setGoing(selectedArticles)}
+                disabled={batchProcessing || !online}
+                className="inline-flex items-center bg-(--color-surface-dim) dark:bg-(--color-dark-surface) text-red-700 dark:text-red-300 rounded-lg font-medium cursor-pointer hover:opacity-80 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{ padding: "0.375rem 0.75rem", fontSize: "0.75rem" }}
+              >
+                Delete ({selected.size})
+              </button>
             </>
           )}
         </div>
       </div>
+
+      <AddBox onAdded={handleAdded} />
+      {articles.length > 5 && (
+        <input type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find in your library" aria-label="Find in your library" className={`${FIELD} mb-4`} />
+      )}
+      {problem && <div className="mb-3"><Problem>{problem}</Problem></div>}
+      {settings?.driveProblem && (
+        <div className="mb-3"><Problem>{`Your Drive folder: ${settings.driveProblem}`}</Problem> <Link to="/settings" className={`text-xs underline ${MUTED}`}>Settings</Link></div>
+      )}
 
       {/* Sync status */}
       {syncStatus && (
@@ -1019,7 +1097,9 @@ export default function ArticleList() {
       {articles.length === 0 ? (
         <p className="text-(--color-muted) dark:text-(--color-dark-muted) text-center py-16">
           {online
-            ? "No articles yet. Add PDFs to your Drive folder and tap Update."
+            ? hasFolder
+              ? "No articles yet. Put PDFs into your Drive folder and tap Update, or add something above."
+              : <>Add the first thing you want to read above. bitsin can also watch a Google Drive folder of yours and bring in every PDF you put there: <Link to="/settings" className="underline underline-offset-2">set it up in Settings</Link>.</>
             : "Offline, and no reading list is cached on this device yet."}
         </p>
       ) : sorted.length === 0 ? (
@@ -1036,7 +1116,7 @@ export default function ArticleList() {
               role={sortMode ? undefined : "link"}
               tabIndex={0}
               onClick={() => { if (!sortMode) navigate(`/article/${article.id}`); }}
-              onKeyDown={(e) => { if (!sortMode && e.key === "Enter") navigate(`/article/${article.id}`); }}
+              onKeyDown={(e) => { if (!sortMode && e.key === "Enter" && e.target === e.currentTarget) navigate(`/article/${article.id}`); }}
               className={`group rounded-xl bg-(--color-surface) dark:bg-(--color-dark-surface) border border-(--color-border) dark:border-(--color-dark-border) hover:border-(--color-accent) dark:hover:border-(--color-dark-accent) transition-colors ${sortMode ? "" : "cursor-pointer"}`}
               style={{
                 padding: "0.75rem",
@@ -1145,7 +1225,7 @@ export default function ArticleList() {
                     <p
                       className="text-(--color-muted) dark:text-(--color-dark-muted) card-preview"
                     >
-                      {article.fullText.slice(0, 200)}...
+                      {article.status === "failed" ? article.ingestError : article.fullText && `${article.fullText.slice(0, 200)}...`}
                     </p>
                     {article.tags.length > 0 && (
                       <div style={{ display: "flex", gap: "0.25rem", marginTop: "0.375rem", flexWrap: "wrap" }}>
@@ -1215,6 +1295,15 @@ export default function ArticleList() {
                           />
                           lastread {fmtDateTime(article.lastReadAt)}
                         </span>
+                        <button
+                          type="button"
+                          disabled={!online}
+                          onClick={(e) => { e.stopPropagation(); setGoing([article]); }}
+                          className="hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) cursor-pointer disabled:opacity-40"
+                          style={{ textDecoration: "underline", textUnderlineOffset: "2px", alignSelf: "flex-start" }}
+                        >
+                          delete
+                        </button>
                       </div>
                       <div className="ts-mobile">
                         <span
@@ -1263,6 +1352,15 @@ export default function ArticleList() {
                           />
                           read {fmtDateTime(article.lastReadAt)}
                         </span>
+                        <button
+                          type="button"
+                          disabled={!online}
+                          onClick={(e) => { e.stopPropagation(); setGoing([article]); }}
+                          className="hover:text-(--color-ink) dark:hover:text-(--color-dark-ink) cursor-pointer disabled:opacity-40"
+                          style={{ textDecoration: "underline", textUnderlineOffset: "2px", alignSelf: "flex-start" }}
+                        >
+                          delete
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1288,6 +1386,20 @@ export default function ArticleList() {
             </div>
           )}
         </div>
+      )}
+      <footer data-public className={`mt-8 pt-4 border-t ${LINE} space-y-1.5`}>
+        <AiLine />
+        <p data-story="privacy" className={`text-xs ${MUTED}`}>
+          Only you can see your library, except an article you share.{" "}
+          {settings && !settings.subscriptions && !account.on && "Some free AI services keep what they are sent, so don’t add anything confidential."}
+        </p>
+      </footer>
+      {going.length > 0 && (
+        <ConfirmModal
+          title={going.length > 1 ? `Delete ${going.length} articles?` : "Delete this article?"}
+          body={`${going.length > 1 ? "They leave" : `“${going[0].title}” leaves`} your library for good. A PDF in your Drive folder stays there and isn’t brought in again.`}
+          confirmLabel="Delete" destructive onCancel={() => setGoing([])} onConfirm={() => void handleDelete()}
+        />
       )}
       {confirmUnpin && (
         <ConfirmModal

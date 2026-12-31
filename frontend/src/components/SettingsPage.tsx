@@ -1,11 +1,15 @@
 import { useState, useEffect, useCallback } from "react";
-import { useNavigate } from "react-router-dom";
-import { signOut, type User } from "firebase/auth";
-import { auth } from "../firebase";
+import { Link, useNavigate } from "react-router-dom";
+import type { User } from "firebase/auth";
 import { useAccount } from "../box";
 import {
+  DRIVE_ACCOUNT,
   getSettings,
   updateUserSettings,
+  setDriveFolder,
+  signOutHere,
+  leaveBitsin,
+  type UserSettingsResponse,
   listVoices,
   addVoice,
   createFinetuneVoice,
@@ -23,6 +27,11 @@ import {
   type StorageEstimate,
 } from "../services/offline";
 
+import ConfirmModal from "./ConfirmModal";
+import { SavingPages, VoiceServer } from "./OwnServices";
+import { Problem } from "./ui";
+
+
 interface Props {
   user: User;
 }
@@ -37,7 +46,13 @@ export default function SettingsPage({ user }: Props) {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
-  const [driveFolderId, setDriveFolderId] = useState("");
+  const [settings, setSettings] = useState<UserSettingsResponse | null>(null);
+  const [folder, setFolder] = useState("");
+  const [folderProblem, setFolderProblem] = useState("");
+  const [ownKey, setOwnKey] = useState("");
+  const [keyProblem, setKeyProblem] = useState("");
+  const [leaving, setLeaving] = useState<"" | "signOut" | "leave">("");
+  const [leaveProblem, setLeaveProblem] = useState("");
   const [narrator, setNarrator] = useState("");
   const [offered, setOffered] = useState<OfferedVoice[]>([]);
   const [offerProblem, setOfferProblem] = useState("");
@@ -119,7 +134,7 @@ export default function SettingsPage({ user }: Props) {
   const loadSettings = useCallback(async () => {
     try {
       const s = await getSettings();
-      setDriveFolderId(s.driveFolderId);
+      setSettings(s);
       setNarrator(s.narrator);
       setVoiceSkins(s.voiceSkins || {});
     } catch (err) {
@@ -134,14 +149,50 @@ export default function SettingsPage({ user }: Props) {
     listVoices().then(setOffered).catch((err) => setOfferProblem(err instanceof Error ? err.message : "Bloomwinnow didn't answer."));
   }, [loadSettings]);
 
-  const handleSaveDriveFolder = async () => {
+  const handleSaveDriveFolder = async (folder: string) => {
     setSaving(true);
+    setFolderProblem("");
     try {
-      await updateUserSettings({ driveFolderId: driveFolderId.trim() });
-      setStatus("Drive folder updated.");
+      const { folderId, name, found } = await setDriveFolder(folder);
+      setSettings((s) => s && { ...s, driveFolderId: folderId, driveFolderName: name, driveProblem: "" });
+      setFolder("");
+      setStatus(folderId
+        ? `“${name}” is watched from now on. ${found ? `It holds ${found} PDF${found === 1 ? "" : "s"}, which come in a few at a time.` : "It holds no PDFs yet."}`
+        : "The folder isn’t watched any more.");
     } catch (err) {
-      setStatus("Failed: " + (err instanceof Error ? err.message : ""));
+      setFolderProblem(err instanceof Error ? err.message : "That did not work. Try again.");
     } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleKey = async (bloomwinnowKey: string) => {
+    setSaving(true);
+    setKeyProblem("");
+    try {
+      await updateUserSettings({ bloomwinnowKey });
+      setOwnKey("");
+      setStatus(bloomwinnowKey ? "Your bloomwinnow answers from now on." : "Your key is deleted here.");
+      await loadSettings();
+      listVoices().then(setOffered).catch(() => {});
+    } catch (err) {
+      setKeyProblem(err instanceof Error ? err.message : "That did not work. Try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    if (pinCount > 0) setLeaving("signOut");
+    else void signOutHere();
+  };
+
+  const handleLeave = async () => {
+    setLeaving("");
+    setSaving(true);
+    setLeaveProblem("");
+    try { await leaveBitsin(); } catch (err) {
+      setLeaveProblem(err instanceof Error ? err.message : "That did not work. Try again.");
       setSaving(false);
     }
   };
@@ -299,7 +350,7 @@ export default function SettingsPage({ user }: Props) {
   return (
     <div style={{ maxWidth: "36rem", margin: "0 auto", padding: "1.5rem 0.75rem 3rem" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
-        <h1 className="font-sans font-bold" style={{ fontSize: "1.25rem" }}>Settings</h1>
+        <h1 data-story="account" className="font-sans font-bold" style={{ fontSize: "1.25rem" }}>Settings</h1>
         <button
           onClick={() => navigate("/")}
           className="text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)"
@@ -341,7 +392,7 @@ export default function SettingsPage({ user }: Props) {
             </div>
           </div>
           <button
-            onClick={() => signOut(auth)}
+            onClick={handleSignOut}
             style={btnStyle}
             className="hover:opacity-80 transition-opacity"
           >
@@ -407,27 +458,53 @@ export default function SettingsPage({ user }: Props) {
       {/* Google Drive */}
       <div style={sectionStyle} className="border-(--color-border) dark:border-(--color-dark-border)">
         <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">Google Drive Folder</span>
-        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-          <input
-            type="text"
-            value={driveFolderId}
-            onChange={(e) => setDriveFolderId(e.target.value)}
-            placeholder="Drive folder ID (leave blank for default)"
-            style={inputStyle}
-            className="border-(--color-border) dark:border-(--color-dark-border)"
-          />
-          <button
-            onClick={handleSaveDriveFolder}
-            disabled={saving}
-            style={btnStyle}
-            className="hover:opacity-80 transition-opacity disabled:opacity-50"
-          >
-            Save
-          </button>
-        </div>
-        <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginTop: "0.375rem" }}>
-          The GDrive folder ID from the folder URL. Overrides the server default.
-        </div>
+        {settings?.driveFolderId ? (
+          <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", fontSize: "0.8rem" }}>
+            <span style={{ flex: 1, minWidth: "12rem" }}>
+              <a href={`https://drive.google.com/drive/folders/${settings.driveFolderId}`} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">
+                {settings.driveFolderName || "Your folder"}
+              </a>{" "}
+              is watched. New PDFs in it come in by themselves within a few minutes.{" "}
+              <Link to="/bookmark" className="underline underline-offset-2">Save web pages into it</Link> with a bookmark.
+            </span>
+            <button onClick={() => void handleSaveDriveFolder("")} disabled={saving} style={btnStyle} className="hover:opacity-80 transition-opacity disabled:opacity-50">
+              Stop watching
+            </button>
+          </div>
+        ) : (
+          <>
+            <p style={{ fontSize: "0.8rem", marginBottom: "0.5rem" }}>
+              {settings?.subscriptions === "site"
+                ? "The folder that was set up with the site is watched. Another one takes its place:"
+                : "bitsin can watch a folder in your Google Drive and bring in every PDF you put there."}
+            </p>
+            <ol style={{ fontSize: "0.75rem", listStyle: "decimal", paddingLeft: "1.25rem", marginBottom: "0.625rem", display: "grid", gap: "0.25rem" }}>
+              <li><a href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Open Google Drive</a> and make a folder, or pick one.</li>
+              <li>
+                Share it with{" "}
+                <button
+                  type="button" title="Copy the address" className="font-mono underline underline-offset-2 cursor-pointer" style={{ wordBreak: "break-all", textAlign: "left" }}
+                  onClick={() => { void navigator.clipboard.writeText(DRIVE_ACCOUNT).then(() => setStatus("Address copied."), () => {}); }}
+                >{DRIVE_ACCOUNT}</button>{" "}
+                as a Viewer. That is bitsin’s own address, and it sees nothing else of your Drive.
+              </li>
+              <li>Open the folder, copy its web address and paste it here.</li>
+            </ol>
+            <p className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.7rem", marginBottom: "0.625rem" }}>
+              Or let <Link to="/bookmark" className="underline">the bookmark for saving web pages</Link> make the folder for you.
+            </p>
+            <form onSubmit={(e) => { e.preventDefault(); void handleSaveDriveFolder(folder); }} style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+              <input
+                type="text" value={folder} onChange={(e) => setFolder(e.target.value)} aria-label="Web address of the folder"
+                placeholder="https://drive.google.com/drive/folders/…" style={inputStyle} className="border-(--color-border) dark:border-(--color-dark-border)"
+              />
+              <button type="submit" disabled={saving || !folder.trim()} style={btnStyle} className="hover:opacity-80 transition-opacity disabled:opacity-50">
+                {saving ? "Looking…" : "Watch"}
+              </button>
+            </form>
+          </>
+        )}
+        {(folderProblem || settings?.driveProblem) && <div style={{ marginTop: "0.5rem" }}><Problem>{folderProblem || settings!.driveProblem}</Problem></div>}
       </div>
 
       {/* Who answers */}
@@ -435,16 +512,41 @@ export default function SettingsPage({ user }: Props) {
         <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">Who answers</span>
         <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap", fontSize: "0.8rem" }}>
           <span style={{ flex: 1, minWidth: "12rem" }}>
-            {account.on ? account.text : "Your own subscriptions, through Bloomwinnow."}
+            {account.on || !settings?.subscriptions ? account.text : "Your own subscriptions, through bloomwinnow."}
           </span>
           <button onClick={account.act} disabled={account.busy} style={btnStyle} className="hover:opacity-80 transition-opacity disabled:opacity-50">
-            {account.on ? account.button : "Use OpenRouter instead"}
+            {account.on || !settings?.subscriptions ? account.button : "Use another account"}
           </button>
         </div>
         <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginTop: "0.375rem" }}>
-          For summaries, questions, pictures and reading PDFs. OpenRouter helps out when Bloomwinnow or the computer behind it is
-          off, and is paid from your balance there. bitsin keeps no key of yours.
+          {settings?.subscriptions
+            ? "For summaries, questions, pictures and reading PDFs. OpenRouter helps out when bloomwinnow or the computer behind it is off, and is paid from your balance there."
+            : "Free AI writes the summaries and answers questions. It has a daily limit that all readers share, and some of its services keep what they are sent. Pictures, recorded voices and the more careful reading of PDFs need an AI account of your own: OpenRouter, or your subscriptions through a bloomwinnow of yours."}
         </div>
+        {settings?.subscriptions !== "site" && (
+          <div style={{ marginTop: "0.75rem", paddingTop: "0.75rem", borderTop: "1px dashed var(--color-border)" }}>
+            <div style={{ fontSize: "0.7rem", fontWeight: 600, marginBottom: "0.25rem" }}>Your subscriptions, through your bloomwinnow</div>
+            {settings?.subscriptions === "own" ? (
+              <button onClick={() => void handleKey("")} disabled={saving} style={btnStyle} className="hover:opacity-80 transition-opacity disabled:opacity-50">Delete my key here</button>
+            ) : (
+              <>
+                <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginBottom: "0.5rem" }}>
+                  With <a href="https://bloomwinnow.web.app" target="_blank" rel="noopener noreferrer" className="underline">bloomwinnow</a> and
+                  onebrowser on a computer of yours, the ChatGPT, Claude or Gemini plan you already pay for does all of this. Make an API key there and paste it
+                  here. bitsin keeps it locked and uses it for your library alone. A new key answers 40 times a day, which many new PDFs use up; “change…” beside it in bloomwinnow raises that.
+                </div>
+                <form onSubmit={(e) => { e.preventDefault(); void handleKey(ownKey.trim()); }} style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                  <input
+                    type="password" autoComplete="off" value={ownKey} onChange={(e) => setOwnKey(e.target.value)} aria-label="Your bloomwinnow key"
+                    placeholder="bw_…" style={inputStyle} className="border-(--color-border) dark:border-(--color-dark-border)"
+                  />
+                  <button type="submit" disabled={saving || !ownKey.trim()} style={btnStyle} className="hover:opacity-80 transition-opacity disabled:opacity-50">Save</button>
+                </form>
+              </>
+            )}
+            {keyProblem && <div style={{ marginTop: "0.5rem" }}><Problem>{keyProblem}</Problem></div>}
+          </div>
+        )}
       </div>
 
       {/* Reading aloud */}
@@ -463,19 +565,20 @@ export default function SettingsPage({ user }: Props) {
               {Object.values(voiceSkins).filter(readable).map((v) => <option key={v.id} value={`voice:${v.id}`}>{v.displayName}</option>)}
             </optgroup>
           )}
-          <optgroup label="Paid from my API credit, through Bloomwinnow">
+          {offered.length > 0 && <optgroup label="Paid from my API credit, through bloomwinnow">
             {offered.filter((v) => !v.id.startsWith("fish/")).map((v) => (
               <option key={v.id} value={`model:${v.id}`} disabled={!v.available}>
                 {v.title}{v.usdPer1kChars ? ` · about $${(v.usdPer1kChars * 15).toFixed(2)} an article` : ""}{v.available ? "" : " (not now)"}
               </option>
             ))}
-          </optgroup>
+          </optgroup>}
           {narrator && !offered.some((v) => `model:${v.id}` === narrator) && !(narrator.startsWith("voice:") && voiceSkins[narrator.slice(6)])
             && <option value={narrator}>{narrator.replace(/^\w+:/, "")}</option>}
         </select>
         <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginTop: "0.375rem" }}>
           The browser’s voice starts at once, works offline and costs nothing, but may stop when a phone’s screen locks. Any other
-          voice makes an audio file first. Prices are for 15,000 letters, about 2,500 words.
+          voice makes an audio file first.{" "}
+          {settings?.subscriptions ? "Prices are for 15,000 letters, about 2,500 words." : "Those need your bloomwinnow, see “Who answers”."}
         </div>
         {offerProblem && <div style={{ fontSize: "0.65rem", marginTop: "0.375rem", color: "#f87171" }}>The paid voices can’t be listed now: {offerProblem}</div>}
       </div>
@@ -484,7 +587,9 @@ export default function SettingsPage({ user }: Props) {
       <div style={sectionStyle} className="border-(--color-border) dark:border-(--color-dark-border)">
         <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">My Voices</span>
         <div className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.65rem", marginBottom: "0.75rem" }}>
-          A voice made at Fish Audio is added by its id. A voice can also be trained here from recordings.
+          A voice made at Fish Audio is added by its id.{" "}
+          It is read through your bloomwinnow.{" "}
+          {settings?.trains ? "A voice can also be trained here from recordings." : "With a voice server of your own, a voice can also be trained here from recordings."}
         </div>
 
         {Object.values(voiceSkins).length > 0 && (
@@ -544,8 +649,10 @@ export default function SettingsPage({ user }: Props) {
           </button>
         </div>
 
+        {settings && <VoiceServer settings={settings} onChange={loadSettings} />}
+
         {/* Tier 3: self-hosted fine-tune */}
-        <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px dashed var(--color-border)" }}
+        {settings?.trains && <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px dashed var(--color-border)" }}
           className="border-(--color-border) dark:border-(--color-dark-border)">
           <div style={{ fontSize: "0.7rem", fontWeight: 600, marginBottom: "0.25rem" }}>
             Fine-tune a voice (Tier 3)
@@ -588,8 +695,36 @@ export default function SettingsPage({ user }: Props) {
           >
             {voiceBusy ? "Working..." : "Fine-tune a voice"}
           </button>
-        </div>
+        </div>}
       </div>
+
+      {/* Saving pages from elsewhere */}
+      {settings && (
+        <div style={sectionStyle} className="border-(--color-border) dark:border-(--color-dark-border)">
+          <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">Saving pages from onebrowser</span>
+          <SavingPages settings={settings} onChange={loadSettings} />
+        </div>
+      )}
+
+      {/* Leaving. The account that runs the site can't be deleted from here. */}
+      {settings && !settings.house && (
+        <div style={sectionStyle} className="border-(--color-border) dark:border-(--color-dark-border)">
+          <span style={labelStyle} className="text-(--color-muted) dark:text-(--color-dark-muted)">Leave bitsin</span>
+          <p className="text-(--color-muted) dark:text-(--color-dark-muted)" style={{ fontSize: "0.7rem", marginBottom: "0.5rem" }}>
+            This deletes your library and your account here, at once and for good. Your Drive folder stays as it is.
+          </p>
+          <button onClick={() => setLeaving("leave")} disabled={saving} style={{ ...btnStyle, color: "#f87171" }} className="hover:opacity-80 transition-opacity disabled:opacity-50">
+            Delete my library and account
+          </button>
+          {leaveProblem && <div style={{ marginTop: "0.5rem" }}><Problem>{leaveProblem}</Problem></div>}
+        </div>
+      )}
+      {leaving === "leave" && (
+        <ConfirmModal title="Delete everything?" body="All your articles and your account here go for good." confirmLabel="Delete everything" destructive onCancel={() => setLeaving("")} onConfirm={() => void handleLeave()} />
+      )}
+      {leaving === "signOut" && (
+        <ConfirmModal title="Sign out?" body={`The ${pinCount === 1 ? "article" : `${pinCount} articles`} kept on this device for reading offline will be deleted from it. Your library stays.`} confirmLabel="Sign out" onCancel={() => setLeaving("")} onConfirm={() => void signOutHere()} />
+      )}
     </div>
   );
 }

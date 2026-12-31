@@ -18,6 +18,7 @@ before(async () => {
   // Links to the emulator's files can't be signed without an account; the stand-ins don't open them.
   const file = Object.getPrototypeOf(admin.storage().bucket().file("x"));
   file.getSignedUrl = async function () { return [`https://files.example/${this.name}`]; };
+  await db.doc("allowedUsers/owner").set({});
   await db.doc("articles/a").set({ userId: "owner", title: "T", fullText: text, summaries: { tldr: "Short and sweet." } });
   await db.doc("settings/owner").set({
     voiceSkins: {
@@ -32,7 +33,7 @@ test("with no voice picked nothing is asked for, and nobody else spends the owne
   await assert.rejects(narrate({ uid: "owner", articleId: "a", level: "full", name: "1" }), /Pick a voice/);
   await assert.rejects(narrate({ uid: "other", articleId: "a", level: "full", voice: "model:fish/s3-pro", name: "1" }), /not found/);
   await db.doc("articles/b").set({ userId: "other", title: "T", fullText: text });
-  await assert.rejects(narrate({ uid: "other", articleId: "b", level: "full", voice: "model:google/gemini-3.8-flash-tts", name: "1" }), /OpenRouter/);
+  await assert.rejects(narrate({ uid: "other", articleId: "b", level: "full", voice: "model:google/gemini-3.8-flash-tts", name: "1" }), /Add a key of yours/);
   assert.equal(there.seen.length, 0);
 });
 

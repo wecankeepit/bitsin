@@ -1,5 +1,5 @@
 /**
- * page.js: fetches a web page that a visitor wants to keep. Anyone can type an address, so only public ones are opened
+ * page.js: fetches a web page that a reader wants to keep. Anyone can type an address, so only public ones are opened
  * (wikiware/webpages.js holds those checks): each name is resolved here and refused when it leads to a private network,
  * again at every redirect, with limits on size and time.
  */
@@ -8,14 +8,16 @@ const https = require("https");
 const zlib = require("zlib");
 const { checkUrl, publicLookup } = require("./wikiware/webpages");
 
-const MOST_BYTES = 12 * 1024 * 1024, MOST_REDIRECTS = 5, TIME_MS = 20_000;
+const MOST_BYTES = 12 * 1024 * 1024, MOST_PICTURE = 5 * 1024 * 1024, MOST_REDIRECTS = 5, TIME_MS = 20_000;
 const say = (words) => Object.assign(new Error(words), { say: true });
 
-function once(url, signal, lookup) {
+const PAGE = "text/html,application/xhtml+xml,application/pdf;q=0.9,text/plain;q=0.8";
+
+function once(url, signal, lookup, { accept = PAGE, most = MOST_BYTES } = {}) {
   return new Promise((resolve, reject) => {
     const req = (url.protocol === "https:" ? https : http).get(url, {
       lookup, signal, agent: false,
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; bitsin/1.0)", Accept: "text/html,application/xhtml+xml,application/pdf;q=0.9,text/plain;q=0.8", "Accept-Language": "en", "Accept-Encoding": "gzip, br" },
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; bitsin/1.0)", Accept: accept, "Accept-Language": "en", "Accept-Encoding": "gzip, br" },
     }, (res) => {
       const { statusCode: status, headers } = res;
       if (status >= 300 && status < 400 && headers.location) { res.destroy(); return resolve({ to: headers.location }); }
@@ -24,7 +26,7 @@ function once(url, signal, lookup) {
       const body = packed === "gzip" ? res.pipe(zlib.createGunzip()) : packed === "br" ? res.pipe(zlib.createBrotliDecompress()) : res;
       const chunks = [];
       let size = 0;
-      body.on("data", (c) => { size += c.length; if (size > MOST_BYTES) { reject(say("That page is too large to keep.")); res.destroy(); } else chunks.push(c); });
+      body.on("data", (c) => { size += c.length; if (size > most) { reject(say("That page is too large to keep.")); res.destroy(); } else chunks.push(c); });
       body.on("end", () => resolve({ status, type: String(headers["content-type"] || "").toLowerCase(), body: Buffer.concat(chunks) }));
       body.on("error", reject);
       res.on("error", reject);
@@ -64,4 +66,21 @@ async function fetchPage(address, { lookup = publicLookup, check = checkUrl } = 
   }
 }
 
-module.exports = { fetchPage };
+/** { type, body: Buffer }: a picture for a page that its reader saves. */
+async function fetchPicture(address, { lookup = publicLookup, check = checkUrl } = {}) {
+  try {
+    const signal = AbortSignal.timeout(TIME_MS);
+    let url = new URL(address);
+    for (let hop = 0; hop <= MOST_REDIRECTS; hop += 1) {
+      check(url);
+      const got = await once(url, signal, lookup, { accept: "image/avif,image/webp,image/*;q=0.8", most: MOST_PICTURE });
+      if (got.to) { url = new URL(got.to, url); continue; }
+      const type = /^image\/[\w.+-]+/.exec(got.type || "")?.[0];
+      if (got.status === 200 && type) return { type, body: got.body };
+      break;
+    }
+  } catch { /* said below */ }
+  throw say("That picture could not be fetched.");
+}
+
+module.exports = { fetchPage, fetchPicture };

@@ -1,0 +1,572 @@
+[
+ {
+  "id": "a001",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "The human saves whatever they want to read as documents in one folder. These read well on a large screen and badly on a phone, and sometimes one would rather listen than read. So they ask for one private place where everything can be read in the same comfortable way, on any device.",
+  "about": [
+   {
+    "project": true
+   }
+  ]
+ },
+ {
+  "id": "a002",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "It should have two levels. On the first, one looks at everything that is waiting, and can choose among several styles for it, borrowed from well-known kinds of pages. On the second there is only a single article.",
+  "about": [
+   {
+    "part": "front-pages"
+   },
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a003",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "An article should be adjustable in length. It can be halved again and again, down to a paragraph and at last to a single sentence. It can also grow in the other direction, with a part that might have come before it and one that might follow. This is the first thing that they want to see working, and whatever has been written once is kept, so that nobody has to wait for it twice.",
+  "about": [
+   {
+    "part": "lengths"
+   }
+  ]
+ },
+ {
+  "id": "a004",
+  "date": "2026-03-06",
+  "subject": "human",
+  "text": "Next comes reading aloud. They weigh the ways of doing it by what a listener would like to do, which is to change the speed, to stop, and to skip ahead or back.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a005",
+  "date": "2026-03-06",
+  "subject": "human",
+  "text": "A small play button could move along with the words as they are spoken. It should be possible to take hold of it, put it down at any sentence, and have the reading start from there.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a006",
+  "date": "2026-03-06",
+  "subject": "human",
+  "text": "They are delighted with this, but it gets in the way of an ordinary click. One should have to ask for it first, with a double click or a long press.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a007",
+  "date": "2026-03-06",
+  "subject": "human",
+  "text": "One voice is quick to start and sounds poor, and another sounds good and takes its time. Couldn’t the first one begin, and hand over to the second when that is ready?",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a008",
+  "date": "2026-03-06",
+  "subject": "human",
+  "text": "Each article gets a picture as soon as it appears in the list, without anybody asking for it. All of them are to look drawn by hand, in black and white, without any writing or symbols.",
+  "about": [
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a009",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "The text that is taken from a document still looks rough. Paragraphs are torn, page numbers stand in the middle, and pictures and links have been lost. The human wants to see the original title, the source and the pictures, and a text that says exactly what the document says.",
+  "about": [
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a010",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "Many of the pictures that come out of a document are of no use, such as small signs and advertisements. They ask for a way to keep only those that belong to the article.",
+  "about": [
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a011",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "What works for a simple magazine page fails with a scholarly one that has columns and figures. So the program should first decide which kind of document it is looking at, and use the more laborious way only where it is needed.",
+  "about": [
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a012",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "Under each title a small line says when the piece was published, when it was added and when it was last read. The list can be sorted by any of these, with the newest additions first.",
+  "about": [
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a013",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "When has something been read? This can be guessed from the time spent on it and how far somebody has scrolled. But one should also be able to say so oneself, with a box to tick beside each article.",
+  "about": [
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a014",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "The first of the other front pages is built after an old news site, with its large type and three columns. At first it hardly resembles its model, so they put the two side by side and go through the differences.",
+  "about": [
+   {
+    "part": "front-pages"
+   }
+  ]
+ },
+ {
+  "id": "a015",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "Only a few of the headlines should come with a picture, and nobody should be able to predict which. A regular pattern would spoil the effect.",
+  "about": [
+   {
+    "part": "front-pages"
+   }
+  ]
+ },
+ {
+  "id": "a016",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "At the top there is a control for light and dark, and beside it one for the size of the letters. Neither does anything at first.",
+  "about": [
+   {
+    "part": "top-bar"
+   }
+  ]
+ },
+ {
+  "id": "a017",
+  "date": "2026-03-06",
+  "approximate": true,
+  "subject": "human",
+  "text": "On a phone the page looks dreadful, they find. The cards should rather grow taller than cut off their text, and the buttons should move on to a second line when there is no room left on the first.",
+  "about": [
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a018",
+  "date": "2026-03-16",
+  "subject": "human",
+  "text": "The controls for the length and for the voice move into a bar at the bottom, so that they can always be reached, wherever one is in the text. The field for a question to the article joins them, and grows with what one types.",
+  "about": [
+   {
+    "part": "reader"
+   },
+   {
+    "part": "lengths"
+   },
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a019",
+  "date": "2026-03-17",
+  "subject": "human",
+  "text": "A drawing looks far better when its background can’t be told from that of the page. So it is turned around when the page changes from light to dark. To find out which drawings are dark, no AI is needed, the human suggests, since it is enough to look at the edges.",
+  "about": [
+   {
+    "part": "front-pages"
+   },
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a020",
+  "date": "2026-03-26",
+  "subject": "human",
+  "text": "Whoever signs in without being allowed to use the site should at least be told so at once.",
+  "about": [
+   {
+    "part": "sign-in"
+   }
+  ]
+ },
+ {
+  "id": "a021",
+  "date": "2026-03-26",
+  "approximate": true,
+  "subject": "human",
+  "text": "A page for the settings is added, on which one can see who is signed in and choose which models do which part of the work.",
+  "about": [
+   {
+    "part": "account"
+   }
+  ]
+ },
+ {
+  "id": "a022",
+  "date": "2026-03-26",
+  "approximate": true,
+  "subject": "human",
+  "text": "The list of models is too long to look through. It is put in order, and becomes shorter as one types.",
+  "about": [
+   {
+    "part": "account"
+   }
+  ]
+ },
+ {
+  "id": "a023",
+  "date": "2026-04-11",
+  "approximate": true,
+  "subject": "human",
+  "text": "The words that are being spoken should be marked in the text, but the marking runs ahead or falls behind. Guessing where the voice might be isn’t good enough. It is better to have no marking at all, they decide, until it is known exactly when each word is spoken.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a024",
+  "date": "2026-04-11",
+  "approximate": true,
+  "subject": "human",
+  "text": "They see a deeper cause. What is good for the eye isn’t good for the ear, since nobody wants to hear a web address read out. Each article needs a second text that is made for listening, and the two have to be matched with each other.",
+  "about": [
+   {
+    "part": "listen"
+   },
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a025",
+  "date": "2026-04-11",
+  "approximate": true,
+  "subject": "human",
+  "text": "The line that names the source of an article often shows where the copy is kept, and not where the piece came from. It should show the original address.",
+  "about": [
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a026",
+  "date": "2026-04-19",
+  "approximate": true,
+  "subject": "human",
+  "text": "It is hard to tell what is stored where. The human works out a row of small signs for each article, one for the server and one for the device, which can be switched on and off, and which move while something is on its way.",
+  "about": [
+   {
+    "part": "offline"
+   },
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a027",
+  "date": "2026-04-19",
+  "approximate": true,
+  "subject": "human",
+  "text": "They don’t want to depend on a single company for the voices. Several others are compared by quality, speed and price, and the settings offer two lists, one of quick voices and one of good ones.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a028",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "One might also listen to a voice of one’s own choosing. A reader could provide a recording that they own, and give the voice that is made from it a name.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a029",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "To prepare an article takes a while. A green dot should therefore say that everything is ready, the good voice as well as the marking of the words, both in the list and beside the title.",
+  "about": [
+   {
+    "part": "library"
+   },
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a030",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "While something is being prepared, one can’t tell whether it is making progress or has got stuck. More should be said about it.",
+  "about": [
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a031",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "The text for the ear becomes a version in its own right. As soon as one presses play it takes the place of the text for the eye, and one can switch between them.",
+  "about": [
+   {
+    "part": "listen"
+   },
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a032",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "The marking must match the voice exactly, or it does more harm than good. Quicker ways of getting there are considered and turned down, because the voice would suffer.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a033",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "A single article can be shared by its address, for as long as a switch at the top is on. Whoever opens it can listen to all the voices that exist already, but can’t have new ones made.",
+  "about": [
+   {
+    "part": "privacy"
+   },
+   {
+    "part": "reader"
+   }
+  ]
+ },
+ {
+  "id": "a034",
+  "date": "2026-06-14",
+  "subject": "human",
+  "text": "While listening they hear some sentences twice, because magazines like to repeat them in large letters beside the text. These should be taken out of the version for the ear.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a035",
+  "date": "2026-06-15",
+  "subject": "human",
+  "text": "Beside the play button there should be a small menu of voices, in which one can switch between those that are ready or ask for another. The controls for the length become more compact, so that the row isn’t overloaded.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a036",
+  "date": "2026-07-31",
+  "subject": "human",
+  "text": "When one is traveling there is often no connection, and just then one would like to read and listen. The human doesn’t want to build an application for phones. The page itself should be able to keep chosen articles.",
+  "about": [
+   {
+    "part": "offline"
+   }
+  ]
+ },
+ {
+  "id": "a037",
+  "date": "2026-08-01",
+  "subject": "human",
+  "text": "They try it on a tablet with the connection switched off. Whatever has a green dot has to play, online or not. They also find that the list has become too long, so that it should load more only when somebody scrolls down.",
+  "about": [
+   {
+    "part": "offline"
+   },
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a038",
+  "date": "2026-08-02",
+  "subject": "human",
+  "text": "Preparing an article for listening and keeping it on the device had been two separate buttons. There is no point in that, since whoever wants the one wants the other. They become one step, and the dot only turns green when both are done.",
+  "about": [
+   {
+    "part": "offline"
+   },
+   {
+    "part": "library"
+   }
+  ]
+ },
+ {
+  "id": "a039",
+  "date": "2026-08-02",
+  "subject": "human",
+  "text": "One should be able to choose a whole stack of articles and then walk away, or let the phone go to sleep, without having to wonder if the work goes on.",
+  "about": [
+   {
+    "part": "library"
+   },
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a040",
+  "date": "2026-08-03",
+  "subject": "human",
+  "text": "A new way of finding out when each word is spoken is worth trying. The marking matters to them, and so far it hasn’t been as dependable as they would like.",
+  "about": [
+   {
+    "part": "listen"
+   }
+  ]
+ },
+ {
+  "id": "a041",
+  "date": "2026-08-30",
+  "subject": "human",
+  "text": "They take stock. The texts have become reliable, but the listening hasn’t. A reading sometimes breaks off, and the marking stops. They had even begun to carry the text over to another program, and would much rather stay here. It is to remain a page on the web in any case.",
+  "about": [
+   {
+    "part": "listen"
+   },
+   {
+    "part": "offline"
+   }
+  ]
+ },
+ {
+  "id": "a042",
+  "date": "2026-08-30",
+  "subject": "human",
+  "text": "Without a connection, one should be able to go back from an article to the list, and to remove a single article from the device to make room. The texts of the latest articles might be fetched in advance, as long as this doesn’t slow down the first visit.",
+  "about": [
+   {
+    "part": "offline"
+   }
+  ]
+ },
+ {
+  "id": "a043",
+  "date": "2026-10-12",
+  "subject": "human",
+  "text": "On a phone the bar at the bottom takes up a good part of the screen. It should be possible to fold it away.",
+  "about": [
+   {
+    "part": "top-bar"
+   }
+  ]
+ },
+ {
+  "id": "a044",
+  "date": "2026-10-12",
+  "subject": "human",
+  "text": "An article that one comes across on a page of headlines should open here directly. For this the text doesn’t have to become a document first, so the two paths are separated, and the document is only made for the archive.",
+  "about": [
+   {
+    "part": "add"
+   }
+  ]
+ },
+ {
+  "id": "a045",
+  "date": "2026-12-27",
+  "subject": "human",
+  "text": "Until now, whoever came without an invitation could see what the site does but not use it. This ends. Everybody who signs in is to get a library of their own.",
+  "about": [
+   {
+    "part": "sign-in"
+   },
+   {
+    "part": "privacy"
+   }
+  ]
+ },
+ {
+  "id": "a046",
+  "date": "2026-12-27",
+  "subject": "human",
+  "text": "The AI that does the work should come from outside the site. A reader uses what is free, or an account that they already have. For pictures and voices, the choice may be small for those who pay nothing.",
+  "about": [
+   {
+    "part": "cost"
+   },
+   {
+    "part": "account"
+   }
+  ]
+ }
+]

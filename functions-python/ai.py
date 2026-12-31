@@ -1,10 +1,12 @@
 """Whose AI answers, and asking it. The Node functions' who.ts, bloomwinnow.ts
 and openrouter.ts do the same for theirs.
 
-bitsin holds nobody's provider key. The owner's work, and all background work,
-goes to his own subscriptions through bloomwinnow (its docs/run-contract.md
-§15.22) and costs nothing per ask. A request that carries a pass from the box at
-the foot of the page goes to that person's own OpenRouter account.
+bitsin holds nobody's provider key. The owner's work goes to his own
+subscriptions through bloomwinnow (its docs/run-contract.md §15.22) and costs
+nothing per ask. Anybody else's goes the same way under a bloomwinnow key of their
+own, saved in Settings, and a request that carries a pass from the box at the foot
+of the page goes to that person's own OpenRouter account. With none of these a PDF
+is read without AI (`on` is "none").
 """
 
 import base64
@@ -21,7 +23,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from firebase_admin import storage
+from firebase_admin import firestore, storage
 from firebase_functions import https_fn
 from firebase_functions.params import SecretParam
 from PIL import Image
@@ -66,7 +68,7 @@ class Unavailable(NoAnswer):
 @dataclass(frozen=True)
 class Who:
     uid: str
-    on: str  # "bloomwinnow" or "openrouter"
+    on: str  # "bloomwinnow", "openrouter" or "none"
     key: str = field(repr=False)
 
 
@@ -85,6 +87,25 @@ def open_pass(sealed, words: str) -> str | None:
     return held.get("k") if fresh and held.get("p", "openrouter") == "openrouter" else None
 
 
+def open_own_key(uid: str, sealed, words: str) -> str:
+    """A person's own bloomwinnow key, sealed by functions/src/ownKey.ts."""
+    if not isinstance(sealed, str) or not words:
+        return ""
+    try:
+        raw = base64.urlsafe_b64decode(sealed + "=" * (-len(sealed) % 4))
+        key = HKDF(SHA256(), 32, b"bitsin", b"own-key-seal-v1").derive(words.encode())
+        return AESGCM(key).decrypt(raw[:12], raw[28:] + raw[12:28], uid.encode()).decode()
+    except Exception:  # noqa: BLE001 - anything unreadable is no key
+        return ""
+
+
+def brought(uid: str, what: str) -> dict:
+    """What a person saved of their own, such as their Drive archive (functions/src/ownKey.ts); empty when nothing."""
+    saved = firestore.client().collection("keys").document(uid).get().to_dict() or {}
+    opened = open_own_key(f"{uid}|{what}", saved.get(what), OPENROUTER_SEAL.value.strip())
+    return json.loads(opened) if opened else {}
+
+
 def who_asks(uid: str, data: dict | None = None) -> Who:
     sealed = (data or {}).get("pass")
     if sealed:
@@ -95,17 +116,19 @@ def who_asks(uid: str, data: dict | None = None) -> Who:
                 "Your OpenRouter sign-in has run out. Sign in again in the box "
                 "at the foot of the page.")
         return Who(uid, "openrouter", key)
-    if uid != OWNER_UID.value.strip():
-        raise https_fn.HttpsError(
-            https_fn.FunctionsErrorCode.FAILED_PRECONDITION,
-            "This needs an AI account of yours. Sign in to OpenRouter in the "
-            "box at the foot of the page.")
-    return Who(uid, "bloomwinnow", BLOOMWINNOW_KEY.value.strip())
+    if uid == OWNER_UID.value.strip():
+        return Who(uid, "bloomwinnow", BLOOMWINNOW_KEY.value.strip())
+    saved = firestore.client().collection("keys").document(uid).get().to_dict() or {}
+    own = open_own_key(uid, saved.get("bloomwinnow"), OPENROUTER_SEAL.value.strip())
+    return Who(uid, "bloomwinnow", own) if own else Who(uid, "none", "")
 
 
 def ask(who: Who, prompt: str, images: list[bytes] | None = None, *, level: int = 3) -> str:
     """One question, with up to MAX_IMAGES JPEGs. `level` is how strong a model
     the subscriptions should use: 1 for a label, 3 for reading and writing."""
+    if who.on == "none":
+        raise NoAnswer("This needs an AI account of yours. Add one in Settings, "
+                       "under \"Who answers\".")
     prompt += _ONLY_TEXT
     text = (_ask_openrouter(who.key, prompt, images or []) if who.on == "openrouter"
             else _ask_bloomwinnow(who.key, prompt, images or [], level)).strip()

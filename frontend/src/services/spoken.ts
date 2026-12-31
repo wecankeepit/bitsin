@@ -1,4 +1,4 @@
-import { sentencesOf } from "../visitor/blocks";
+import { sentencesOf } from "./sentences";
 import type { WordTimestamp } from "./api";
 
 /**

@@ -2,6 +2,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { timingSafeEqual } from "crypto";
+import { reportSecret } from "./voiceSkins";
 import type { VoiceSkin } from "./openrouter";
 
 const voiceCallbackSecret = defineSecret("VOICE_CALLBACK_SECRET");
@@ -36,14 +37,14 @@ export const voiceTrainingCallback = onRequest(
       metrics?: Record<string, unknown>;
     };
 
-    const expected = voiceCallbackSecret.value();
-    if (!expected || !body.secret || !secretsMatch(body.secret, expected)) {
-      res.status(401).send("unauthorized");
+    const { uid, voiceId } = body;
+    if (typeof uid !== "string" || typeof voiceId !== "string" || !/^\w{1,128}$/.test(uid) || !/^vs_[a-z0-9]+$/i.test(voiceId)) {
+      res.status(400).send("uid and voiceId are required");
       return;
     }
-    const { uid, voiceId } = body;
-    if (!uid || !voiceId) {
-      res.status(400).send("uid and voiceId are required");
+    const words = voiceCallbackSecret.value();
+    if (!words || typeof body.secret !== "string" || !secretsMatch(body.secret, reportSecret(words, uid))) {
+      res.status(401).send("unauthorized");
       return;
     }
 
@@ -58,13 +59,21 @@ export const voiceTrainingCallback = onRequest(
     const updates: Record<string, unknown> = {};
     if (body.status === "ready" && body.modelPath) {
       updates[`voiceSkins.${voiceId}.status`] = "ready";
-      updates[`voiceSkins.${voiceId}.modelPath`] = body.modelPath;
+      updates[`voiceSkins.${voiceId}.modelPath`] = String(body.modelPath).slice(0, 500);
       updates[`voiceSkins.${voiceId}.error`] = admin.firestore.FieldValue.delete();
     } else {
       updates[`voiceSkins.${voiceId}.status`] = "failed";
-      updates[`voiceSkins.${voiceId}.error`] = body.error || "Training failed";
+      updates[`voiceSkins.${voiceId}.error`] = String(body.error || "Training failed").slice(0, 500);
     }
     await docRef.update(updates);
+
+    // The recordings go once every voice made of them is settled.
+    const skins = Object.values(((await docRef.get()).data()?.voiceSkins ?? {}) as Record<string, VoiceSkin>);
+    const from = skin.evalGroupId;
+    if (from && !skins.some((s) => s.evalGroupId === from && s.status === "training")) {
+      await admin.storage().bucket().deleteFiles({ prefix: `training/${uid}/${from}/`, force: true })
+        .catch((err) => console.warn("voiceTrainingCallback: recordings:", err));
+    }
 
     res.status(200).json({ ok: true });
   },

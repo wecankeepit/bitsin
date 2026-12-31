@@ -46,6 +46,8 @@ export const SUMMARY_LABELS: Record<SummaryLevel, string> = {
 
 export interface Article {
   id: string;
+  /** Whose library it is in. */
+  userId?: string;
   title: string;
   drudgeTitle?: string;
   sourceUrl: string;
@@ -83,6 +85,8 @@ export interface Article {
   pdfWordCount?: number;
   processedAt?: Date;
   shared?: boolean;
+  /** Added without any AI: title and tags are still to be made. */
+  unlabelled?: boolean;
   /** Direct ingest (onebrowser): absent on Drive-synced articles, which are ready. */
   status?: "processing" | "ready" | "failed";
   ingestError?: string;
