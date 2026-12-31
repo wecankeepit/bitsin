@@ -288,6 +288,11 @@ export async function labelArticle(id: string): Promise<Pick<Article, "title" | 
   return { title, drudgeTitle: headline, tags };
 }
 
+/** Which pieces of a page that is being saved make up its article, as runs of their numbers. */
+export async function tidy(page: string): Promise<[number, number][]> {
+  return (await hasOwnAi() ? await asking<{ keep: [number, number][] }>("tidyPage", { page }) : await ask<{ keep: [number, number][] }>({ do: "tidy", page })).keep;
+}
+
 // --- Adding by hand, and taking out ---
 
 const MOST_PDF = 20 * 1024 * 1024;

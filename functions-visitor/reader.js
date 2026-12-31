@@ -5,6 +5,7 @@
  *   add      { kind: 'link', url } | { kind: 'text', text, title? } | { kind: 'pdf', pdf: base64, name }
  *              → { id, unread }          an unread one is a PDF: the page has it read by `reprocess_article`
  *   picture  { url }                     → { type, data: base64 }     for a page that its reader saves as a PDF (frontend/src/clip)
+ *   tidy     { page }                    → { keep: [[from, to]] }     which pieces of such a page are the article
  *   label    { id }                      a title, a headline and tags                       → { title, headline, tags }
  *   shorten  { id, level }               → { text }
  *   extend   { id, direction }           → { text }
@@ -12,7 +13,7 @@
  *   remove   { id }
  *   leave    {}                          deletes the library and the account
  *
- * The questions among them (label to chat) run on free models, or on the AI account whose `pass` or `plans` comes along, as in wikiware/site.js.
+ * The questions among them (tidy to chat) run on free models, or on the AI account whose `pass` or `plans` comes along, as in wikiware/site.js.
  * There is no third way: this codebase has no key of the owner's to fall back to.
  */
 const admin = require("firebase-admin");
@@ -115,6 +116,13 @@ const DO = {
     if (!limits.burstRateLimit(`picture:${uid}`, 60) || !await limits.checkDailyIpLimit(`picture:${uid}`, PICTURES_A_DAY)) throw say("Too many pictures. Try again later.", 429);
     const { type, body: bytes } = await fetchPicture(String(body.url || "").slice(0, 4000));
     return { type, data: bytes.toString("base64") };
+  },
+  async tidy(at) {
+    const page = typeof at.body.page === "string" ? at.body.page : "";
+    if (!page.trim()) throw say("There is no page to look at.");
+    if (page.length > asks.MOST_PAGE) throw say("This page is too long for the AI.");
+    const got = await question(asks.tidy(page), at);
+    return waits(got) ? got : { keep: got.value, cost: got.cost };
   },
   async label(at) {
     const { uid, body: { id } } = at, article = await library.open(uid, id);

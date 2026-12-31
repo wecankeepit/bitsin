@@ -5,7 +5,7 @@
 const KEY = "bitsin:handed";
 let held = "";
 
-if (window.location.pathname === "/save" && window.location.hash.startsWith("#1.")) {
+if (window.location.pathname === "/save" && /^#[12]\./.test(window.location.hash)) {
   held = window.location.hash.slice(1);
   window.history.replaceState(null, "", "/save");
   try { sessionStorage.setItem(KEY, held); } catch { try { sessionStorage.removeItem(KEY); } catch { /* no storage: this visit only */ } }
