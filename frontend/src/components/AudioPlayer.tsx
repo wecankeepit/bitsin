@@ -509,7 +509,7 @@ export default function AudioPlayer({
       <button
         onClick={() => skip(-10)}
         disabled={!audioUrl}
-        className="w-6 h-6 sm:w-7 sm:h-7 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
+        className="w-6 h-6 sm:w-7 sm:h-7 pointer-coarse:min-w-10 pointer-coarse:min-h-10 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
           text-(--color-muted) dark:text-(--color-dark-muted)
           hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)
           disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"
@@ -522,7 +522,7 @@ export default function AudioPlayer({
         data-story="listen"
         onClick={togglePlayPause}
         disabled={generating}
-        className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full
+        className="w-7 h-7 sm:w-8 sm:h-8 pointer-coarse:min-w-11 pointer-coarse:min-h-11 flex items-center justify-center rounded-full
           bg-(--color-ink) dark:bg-(--color-dark-ink)
           text-(--color-paper) dark:text-(--color-dark-paper)
           hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer disabled:cursor-wait text-xs sm:text-sm"
@@ -534,7 +534,7 @@ export default function AudioPlayer({
       <button
         onClick={() => skip(30)}
         disabled={!audioUrl}
-        className="w-6 h-6 sm:w-7 sm:h-7 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
+        className="w-6 h-6 sm:w-7 sm:h-7 pointer-coarse:min-w-10 pointer-coarse:min-h-10 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
           text-(--color-muted) dark:text-(--color-dark-muted)
           hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)
           disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"

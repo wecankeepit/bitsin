@@ -13,10 +13,10 @@ interface Props {
   togglePlaybackRef: React.MutableRefObject<(() => void) | null>;
 }
 
-const ROUND = `w-6 h-6 sm:w-7 sm:h-7 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
+const ROUND = `w-6 h-6 sm:w-7 sm:h-7 pointer-coarse:min-w-10 pointer-coarse:min-h-10 flex items-center justify-center rounded text-[10px] sm:text-xs font-medium
   text-(--color-muted) dark:text-(--color-dark-muted) hover:text-(--color-ink) dark:hover:text-(--color-dark-ink)
   disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default`;
-const SELECT = `h-6 sm:h-7 rounded text-[10px] sm:text-xs cursor-pointer
+const SELECT = `h-6 sm:h-7 pointer-coarse:h-10 rounded text-[10px] sm:text-xs cursor-pointer
   bg-(--color-surface-dim) dark:bg-(--color-dark-surface) text-(--color-muted) dark:text-(--color-dark-muted)`;
 
 /** Reads the article with the browser's own voice: free, at once, and also offline. The controls are AudioPlayer's. */
@@ -71,7 +71,7 @@ export default function SpeechPlayer({ textKey, spoken, onProgress, seekFraction
         type="button"
         onClick={toggle}
         disabled={quiet}
-        className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full
+        className="w-7 h-7 sm:w-8 sm:h-8 pointer-coarse:min-w-11 pointer-coarse:min-h-11 flex items-center justify-center rounded-full
           bg-(--color-ink) dark:bg-(--color-dark-ink) text-(--color-paper) dark:text-(--color-dark-paper)
           hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer disabled:cursor-default text-xs sm:text-sm"
         title={playing ? "Pause" : "Read aloud with this browser’s voice"}

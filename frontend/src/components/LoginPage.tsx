@@ -5,6 +5,7 @@ import {
   signInWithRedirect,
   signInWithEmailAndPassword,
 } from "firebase/auth";
+import { Link } from "react-router-dom";
 import { auth } from "../firebase";
 
 export default function LoginPage() {
@@ -78,6 +79,13 @@ export default function LoginPage() {
           Free for anyone. Free AI models answer, or an AI account you already have.
         </p>
 
+        <Link
+          to="/sample"
+          className="mt-2 inline-flex items-center justify-center min-h-10 px-3 text-sm underline text-(--color-ink) dark:text-(--color-dark-ink)"
+        >
+          Try a sample article first
+        </Link>
+
         {showEmail ? (
           <form onSubmit={handleEmailLogin} className="mt-4 space-y-2 text-left">
             <input
@@ -107,7 +115,7 @@ export default function LoginPage() {
         ) : (
           <button
             onClick={() => setShowEmail(true)}
-            className="mt-4 text-xs text-(--color-muted) dark:text-(--color-dark-muted) hover:underline cursor-pointer"
+            className="mt-1 block mx-auto min-h-10 px-3 text-xs text-(--color-muted) dark:text-(--color-dark-muted) hover:underline cursor-pointer"
           >
             Use email instead
           </button>

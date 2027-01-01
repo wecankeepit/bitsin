@@ -10,6 +10,7 @@ import ArticleList from "./components/ArticleList";
 import ArticlePage from "./components/ArticlePage";
 import DrudgePage from "./components/DrudgePage";
 import SavePage, { GetBookmark } from "./components/SavePage";
+import SamplePage from "./components/SamplePage";
 import SettingsPage from "./components/SettingsPage";
 import ShareControl from "./components/ShareControl";
 import { showBox } from "./box";
@@ -76,6 +77,7 @@ export default function App() {
   }, []);
 
   const articleMatch = useMatch("/article/:id");
+  const sample = useMatch("/sample");
   const saving = useMatch("/save"), bookmarking = useMatch("/bookmark");
   const focusPref = useFocusMode();
   const focus = focusPref && !!articleMatch;
@@ -244,6 +246,8 @@ export default function App() {
       </div>
     );
   }
+
+  if (sample) return <SamplePage />;
 
   if (!user) {
     return <LoginPage />;
